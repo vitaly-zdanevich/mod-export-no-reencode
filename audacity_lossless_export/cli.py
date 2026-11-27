@@ -1,0 +1,330 @@
+"""Command-line interface for audacity-lossless-export."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .aup import AudacityProjectInfo, ProjectParseError, load_project
+from .ffmpeg import (
+    FFmpegError,
+    export_concat,
+    export_split,
+    map_project_tags,
+    probe_media,
+)
+from .planner import PlanningError, build_export_plan
+
+
+def _fmt_time(seconds: float) -> str:
+    sign = "-" if seconds < 0 else ""
+    total_ms = round(abs(seconds) * 1000)
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    if h > 0:
+        return f"{sign}{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+    return f"{sign}{m:02d}:{s:02d}.{ms:03d}"
+
+
+def _print_inspection(project: AudacityProjectInfo) -> None:
+    print(f"File: {project.path} ({project.source_kind})")
+    if project.audacity_version:
+        print(f"Audacity version: {project.audacity_version}")
+    if project.project_rate:
+        print(f"Project rate: {project.project_rate:g} Hz")
+    if project.used_autosave:
+        print("Document source: autosave")
+    elif project.has_autosave:
+        print("Document source: project (note: non-empty autosave also present)")
+    if project.master_active_effects:
+        print(f"Master active effects: {', '.join(project.master_active_effects)}")
+
+    if project.wave_tracks:
+        print(f"\nWave tracks ({len(project.wave_tracks)}):")
+        for track in project.wave_tracks:
+            flags: list[str] = [f"{track.channels}ch", f"{track.rate:g}Hz"]
+            if track.mute:
+                flags.append("MUTED")
+            if track.solo:
+                flags.append("SOLO")
+            if abs(track.gain - 1.0) > 1e-4:
+                flags.append(f"gain={track.gain:.3f}")
+            if abs(track.pan) > 1e-4:
+                flags.append(f"pan={track.pan:.3f}")
+            if track.active_effects:
+                flags.append(f"effects={len(track.active_effects)}")
+            print(f"  [{track.index}] {track.name!r} ({', '.join(flags)})")
+            for idx, clip in enumerate(track.clips, start=1):
+                print(
+                    f"      clip {idx}: {clip.name!r} "
+                    f"source=[{_fmt_time(clip.source_start)} .. {_fmt_time(clip.source_end)}] "
+                    f"timeline=[{_fmt_time(clip.play_start)} .. {_fmt_time(clip.play_end)}] "
+                    f"(seq={clip.sequence_duration:.3f}s, trimL={clip.trim_left:.3f}s, trimR={clip.trim_right:.3f}s)"
+                )
+
+    if project.label_tracks:
+        print(f"\nLabel tracks ({len(project.label_tracks)}):")
+        for ltrack in project.label_tracks:
+            print(f"  [{ltrack.index}] {ltrack.name!r} ({len(ltrack.labels)} label(s))")
+            for idx, lbl in enumerate(ltrack.labels, start=1):
+                kind = "point" if lbl.is_point else "region"
+                title = f" {lbl.title!r}" if lbl.title else ""
+                print(
+                    f"      label {idx} ({kind}): "
+                    f"[{_fmt_time(lbl.start)} .. {_fmt_time(lbl.end)}]{title}"
+                )
+
+    if project.tags:
+        print(f"\nMetadata tags ({len(project.tags)}):")
+        for key, value in project.tags.items():
+            print(f"  {key} = {value}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="audacity-lossless-export",
+        description=(
+            "Export cuts/splits from an Audacity project (.aup3/.aup4/.aup) or exported "
+            "label file (.txt) using FFmpeg stream copy (-c copy) without re-encoding."
+        ),
+    )
+    parser.add_argument(
+        "project",
+        type=Path,
+        help="Path to Audacity project (.aup3, .aup4, .aup) or exported labels (.txt).",
+    )
+    parser.add_argument(
+        "media",
+        type=Path,
+        nargs="?",
+        help="Path to the original compressed audio/video file (required unless --inspect).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help=(
+            "Output file path (default: <media_stem>_lossless<ext>), or output directory "
+            "when --split is used (default: <media_stem>_splits/)."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "clips", "labels"),
+        default="auto",
+        help="Source of cut intervals: wave clips, label track, or auto-detect (default: auto).",
+    )
+    parser.add_argument(
+        "--track",
+        help="Wave track 0-based index or name (used in clips mode).",
+    )
+    parser.add_argument(
+        "--label-track",
+        help="Label track 0-based index or name (used in labels mode).",
+    )
+    parser.add_argument(
+        "--invert",
+        action="store_true",
+        help="Treat clips/labels as regions to REMOVE and keep everything else.",
+    )
+    parser.add_argument(
+        "--split",
+        action="store_true",
+        help="Export each segment as a separate file instead of concatenating into one file.",
+    )
+    parser.add_argument(
+        "--autosave",
+        action="store_true",
+        help="Read the .aup3/.aup4 autosave table (for unsaved changes in an open project).",
+    )
+    parser.add_argument(
+        "--apply-project-tags",
+        action="store_true",
+        help="Overlay metadata tags stored in the Audacity project onto the output file(s).",
+    )
+
+    stream_group = parser.add_mutually_exclusive_group()
+    stream_group.add_argument(
+        "--audio-only",
+        action="store_true",
+        help="Map only audio streams (-map 0:a), even if the input contains video.",
+    )
+    stream_group.add_argument(
+        "--all-streams",
+        action="store_true",
+        help="Map all streams (-map 0), including subtitles and attached cover art.",
+    )
+
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        help="Print parsed tracks, clips, labels, and tags from the project and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the cut plan and FFmpeg commands without running FFmpeg.",
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Abort if any warning is detected (e.g. destructive edits, active effects, gain != 1).",
+    )
+    parser.add_argument(
+        "-y",
+        "--overwrite",
+        action="store_true",
+        help="Overwrite existing output file(s).",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print FFmpeg commands as they run.",
+    )
+    parser.add_argument(
+        "--ffmpeg",
+        default="ffmpeg",
+        help="Path to ffmpeg executable (default: ffmpeg).",
+    )
+    parser.add_argument(
+        "--ffprobe",
+        default="ffprobe",
+        help="Path to ffprobe executable (default: ffprobe).",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        project = load_project(args.project, use_autosave=args.autosave)
+    except (FileNotFoundError, ProjectParseError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.inspect:
+        _print_inspection(project)
+        if args.media is None:
+            return 0
+        print()
+
+    if args.media is None:
+        parser.error("the following argument is required: media (unless --inspect is specified)")
+
+    try:
+        media_info = probe_media(args.media, ffprobe_bin=args.ffprobe)
+    except (FileNotFoundError, FFmpegError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        plan = build_export_plan(
+            project,
+            media_duration=media_info.duration,
+            mode=args.mode,
+            track=args.track,
+            label_track=args.label_track,
+            invert=args.invert,
+        )
+    except PlanningError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if media_info.has_attached_pic and not args.all_streams and not args.audio_only:
+        plan.warnings.append(
+            "Input contains attached cover art (attached_pic); mapping audio only (-map 0:a) "
+            "to avoid concat/trim muxer issues. Pass --all-streams to keep it."
+        )
+
+    for warning in plan.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+    if args.strict and plan.warnings:
+        print("Error: aborting due to warnings (--strict).", file=sys.stderr)
+        return 2
+
+    codecs = ", ".join(f"{s.codec_type}:{s.codec_name}" for s in media_info.streams) or "unknown"
+    dur_str = _fmt_time(media_info.duration) if media_info.duration is not None else "unknown"
+    print(f"Input media: {media_info.path} (duration={dur_str}, streams={codecs})")
+    print(
+        f"Plan ({plan.mode}{' + invert' if args.invert else ''}): "
+        f"{len(plan.segments)} segment(s) from {plan.source_description}, "
+        f"total ~{_fmt_time(plan.total_duration)}"
+    )
+    for idx, seg in enumerate(plan.segments, start=1):
+        label_part = f" {seg.label!r}" if seg.label else ""
+        print(
+            f"  {idx:02d}. [{_fmt_time(seg.start)} .. {_fmt_time(seg.end)}] "
+            f"({_fmt_time(seg.duration)}){label_part}"
+        )
+
+    if args.inspect:
+        return 0
+
+    stream_selection = "auto"
+    if args.audio_only:
+        stream_selection = "audio"
+    elif args.all_streams:
+        stream_selection = "all"
+
+    extra_metadata = map_project_tags(project.tags) if args.apply_project_tags else []
+
+    if args.dry_run:
+        print("\nPlanned FFmpeg command(s):")
+
+    try:
+        if args.split:
+            out_dir = args.output or (media_info.path.parent / f"{media_info.path.stem}_splits")
+            outputs, _ = export_split(
+                media_info,
+                plan.segments,
+                out_dir,
+                stream_selection=stream_selection,
+                overwrite=args.overwrite,
+                extra_metadata=extra_metadata,
+                dry_run=args.dry_run,
+                verbose=args.verbose,
+                ffmpeg_bin=args.ffmpeg,
+            )
+            action = "Would write" if args.dry_run else "Wrote"
+            print(f"\n{action} {len(outputs)} file(s) in {out_dir}")
+        else:
+            out_file = args.output or (
+                media_info.path.parent / f"{media_info.path.stem}_lossless{media_info.path.suffix}"
+            )
+            export_concat(
+                media_info,
+                plan.segments,
+                out_file,
+                stream_selection=stream_selection,
+                overwrite=args.overwrite,
+                extra_metadata=extra_metadata,
+                dry_run=args.dry_run,
+                verbose=args.verbose,
+                ffmpeg_bin=args.ffmpeg,
+            )
+            action = "Would write" if args.dry_run else "Wrote"
+            print(f"\n{action} {out_file}")
+    except FFmpegError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

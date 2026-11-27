@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audacity-lossless-export"
+version = "0.1.0"
+description = "Lossless FFmpeg stream-copy exporter driven by Audacity projects (.aup3/.aup4/.aup) or label files."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Vitaly Zdanevich" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "mypy>=1.11",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+audacity-lossless-export = "audacity_lossless_export.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["audacity_lossless_export*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "B",    # flake8-bugbear
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "I",    # isort
+    "RUF",  # ruff-specific rules
+    "SIM",  # flake8-simplify
+    "UP",   # pyupgrade
+    "W",    # pycodestyle warnings
+]
+ignore = [
+    "E501",  # handled by formatter / long descriptive strings
+]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unreachable = true
+files = ["audacity_lossless_export", "tools", "tests"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests", "tools"]
+python_files = ["test_*.py"]

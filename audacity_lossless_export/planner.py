@@ -1,0 +1,375 @@
+"""Convert parsed Audacity project tracks/clips or labels into lossless cut segments."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .aup import AudacityProjectInfo, LabelTrackInfo, WaveTrackInfo
+
+MIN_SEGMENT_SEC = 1e-3
+DURATION_MISMATCH_TOLERANCE_SEC = 0.25
+
+
+class PlanningError(ValueError):
+    """Raised when a lossless export plan cannot be constructed."""
+
+
+@dataclass(frozen=True)
+class Segment:
+    start: float
+    end: float
+    label: str = ""
+    timeline_start: float | None = None
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+
+@dataclass
+class ExportPlan:
+    mode: str  # "clips" or "labels"
+    segments: list[Segment] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    source_description: str = ""
+
+    @property
+    def total_duration(self) -> float:
+        return sum(seg.duration for seg in self.segments)
+
+
+def _audible_wave_tracks(project: AudacityProjectInfo) -> list[WaveTrackInfo]:
+    if not project.wave_tracks:
+        return []
+    any_solo = any(track.solo for track in project.wave_tracks)
+    return [track for track in project.wave_tracks if (track.solo if any_solo else not track.mute)]
+
+
+def _select_wave_track(
+    project: AudacityProjectInfo,
+    selector: str | None,
+    warnings: list[str],
+) -> WaveTrackInfo:
+    if not project.wave_tracks:
+        raise PlanningError("Project contains no wave tracks.")
+
+    if selector is not None:
+        if selector.isdigit():
+            idx = int(selector)
+            if 0 <= idx < len(project.wave_tracks):
+                return project.wave_tracks[idx]
+            raise PlanningError(
+                f"Wave track index {idx} out of range (0..{len(project.wave_tracks) - 1})."
+            )
+        lowered = selector.lower()
+        for track in project.wave_tracks:
+            if track.name.lower() == lowered:
+                return track
+        available = ", ".join(f"{t.index}:{t.name!r}" for t in project.wave_tracks)
+        raise PlanningError(f"Wave track {selector!r} not found. Available: {available}")
+
+    audible = [t for t in _audible_wave_tracks(project) if t.clips]
+    if not audible:
+        raise PlanningError("No audible wave tracks with clips found in project.")
+    if len(audible) > 1:
+        names = ", ".join(f"{t.index}:{t.name!r}" for t in audible)
+        warnings.append(
+            f"Multiple audible wave tracks found ({names}); FFmpeg stream copy cannot mix tracks. "
+            f"Using track {audible[0].index} ({audible[0].name!r}). Pass --track to choose another."
+        )
+    return audible[0]
+
+
+def _select_label_track(
+    project: AudacityProjectInfo,
+    selector: str | None,
+    warnings: list[str],
+) -> LabelTrackInfo:
+    if not project.label_tracks:
+        raise PlanningError("Project contains no label tracks.")
+
+    if selector is not None:
+        if selector.isdigit():
+            idx = int(selector)
+            if 0 <= idx < len(project.label_tracks):
+                return project.label_tracks[idx]
+            raise PlanningError(
+                f"Label track index {idx} out of range (0..{len(project.label_tracks) - 1})."
+            )
+        lowered = selector.lower()
+        for track in project.label_tracks:
+            if track.name.lower() == lowered:
+                return track
+        available = ", ".join(f"{t.index}:{t.name!r}" for t in project.label_tracks)
+        raise PlanningError(f"Label track {selector!r} not found. Available: {available}")
+
+    non_empty = [t for t in project.label_tracks if t.labels]
+    if not non_empty:
+        raise PlanningError("All label tracks are empty.")
+    if len(non_empty) > 1:
+        names = ", ".join(f"{t.index}:{t.name!r}" for t in non_empty)
+        warnings.append(
+            f"Multiple non-empty label tracks found ({names}); using label track "
+            f"{non_empty[0].index} ({non_empty[0].name!r}). Pass --label-track to choose another."
+        )
+    return non_empty[0]
+
+
+def _has_clip_edits(track: WaveTrackInfo) -> bool:
+    if len(track.clips) != 1:
+        return True
+    clip = track.clips[0]
+    return clip.trim_left > 1e-4 or clip.trim_right > 1e-4
+
+
+def _invert_segments(segments: list[Segment], media_duration: float) -> list[Segment]:
+    if media_duration <= 0:
+        raise PlanningError("Cannot invert segments without a known positive media duration.")
+
+    clamped: list[tuple[float, float]] = []
+    for seg in segments:
+        s = max(0.0, min(media_duration, seg.start))
+        e = max(0.0, min(media_duration, seg.end))
+        if e - s > MIN_SEGMENT_SEC:
+            clamped.append((s, e))
+
+    if not clamped:
+        return [Segment(0.0, media_duration)]
+
+    clamped.sort()
+    merged: list[tuple[float, float]] = [clamped[0]]
+    for s, e in clamped[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + MIN_SEGMENT_SEC:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+
+    kept: list[Segment] = []
+    cursor = 0.0
+    for s, e in merged:
+        if s - cursor > MIN_SEGMENT_SEC:
+            kept.append(Segment(cursor, s))
+        cursor = max(cursor, e)
+    if media_duration - cursor > MIN_SEGMENT_SEC:
+        kept.append(Segment(cursor, media_duration))
+
+    return kept
+
+
+def _plan_from_clips(
+    project: AudacityProjectInfo,
+    media_duration: float | None,
+    track_selector: str | None,
+    invert: bool,
+    warnings: list[str],
+) -> ExportPlan:
+    track = _select_wave_track(project, track_selector, warnings)
+    if not track.clips:
+        raise PlanningError(f"Selected wave track {track.name!r} has no clips.")
+
+    if project.master_active_effects:
+        warnings.append(
+            f"Master realtime effects are active ({', '.join(project.master_active_effects)}); "
+            "they will be ignored during stream copy."
+        )
+    if track.active_effects:
+        warnings.append(
+            f"Track realtime effects are active ({', '.join(track.active_effects)}); "
+            "they will be ignored during stream copy."
+        )
+    if abs(track.gain - 1.0) > 1e-4:
+        warnings.append(
+            f"Track gain is {track.gain:.3f} (not 1.0); volume changes are ignored during stream copy."
+        )
+    if abs(track.pan) > 1e-4:
+        warnings.append(
+            f"Track pan is {track.pan:.3f} (not 0.0); pan changes are ignored during stream copy."
+        )
+
+    sorted_clips = sorted(track.clips, key=lambda c: (c.play_start, c.play_end))
+    segments: list[Segment] = []
+
+    for idx, clip in enumerate(sorted_clips):
+        if clip.cent_shift != 0 or abs(clip.stretch_ratio - 1.0) > 1e-4:
+            warnings.append(
+                f"Clip {idx + 1} ({clip.name!r}) has pitch/speed changes "
+                f"(centShift={clip.cent_shift}, stretch={clip.stretch_ratio:.4f}); "
+                "these are ignored during stream copy."
+            )
+        if clip.has_non_unity_envelope:
+            warnings.append(
+                f"Clip {idx + 1} ({clip.name!r}) has envelope volume points; "
+                "envelopes are ignored during stream copy."
+            )
+
+        if media_duration is not None and clip.sequence_duration > 0:
+            diff = abs(clip.sequence_duration - media_duration)
+            if diff > DURATION_MISMATCH_TOLERANCE_SEC:
+                warnings.append(
+                    f"Clip {idx + 1} ({clip.name!r}) underlying sequence duration "
+                    f"({clip.sequence_duration:.3f}s) differs from input media duration "
+                    f"({media_duration:.3f}s) by {diff:.3f}s. This usually means destructive "
+                    "Delete/Cut was used inside the clip (breaking source timestamp mapping) "
+                    "or the wrong input media file was supplied. Prefer Split + Trim/Delete Clip, "
+                    "or use --mode labels."
+                )
+
+        if idx > 0:
+            prev = sorted_clips[idx - 1]
+            gap = clip.play_start - prev.play_end
+            if gap > 0.05:
+                warnings.append(
+                    f"Gap of {gap:.3f}s between clips {idx} and {idx + 1} on the timeline; "
+                    "FFmpeg concat will join them back-to-back without inserting silence."
+                )
+            elif gap < -0.05:
+                warnings.append(
+                    f"Clips {idx} and {idx + 1} overlap by {-gap:.3f}s on the timeline."
+                )
+
+        start = clip.source_start
+        end = clip.source_end
+        if media_duration is not None:
+            end = min(end, media_duration)
+        if end - start > MIN_SEGMENT_SEC:
+            segments.append(
+                Segment(start=start, end=end, label=clip.name, timeline_start=clip.play_start)
+            )
+
+    if invert:
+        effective_duration = media_duration
+        if effective_duration is None and sorted_clips:
+            effective_duration = max(c.sequence_duration for c in sorted_clips)
+        if effective_duration is None or effective_duration <= 0:
+            raise PlanningError("Cannot invert clip segments without a known media duration.")
+        segments = _invert_segments(segments, effective_duration)
+
+    if not segments:
+        raise PlanningError("Resulting export plan has no non-empty segments.")
+
+    return ExportPlan(
+        mode="clips",
+        segments=segments,
+        warnings=warnings,
+        source_description=f"wave track {track.index} ({track.name!r}, {len(track.clips)} clip(s))",
+    )
+
+
+def _plan_from_labels(
+    project: AudacityProjectInfo,
+    media_duration: float | None,
+    label_track_selector: str | None,
+    invert: bool,
+    warnings: list[str],
+) -> ExportPlan:
+    label_track = _select_label_track(project, label_track_selector, warnings)
+    labels = sorted(label_track.labels, key=lambda lbl: (lbl.start, lbl.end))
+    if not labels:
+        raise PlanningError(f"Label track {label_track.name!r} has no labels.")
+
+    all_points = all(lbl.is_point for lbl in labels)
+    segments: list[Segment] = []
+
+    if all_points:
+        if invert:
+            raise PlanningError(
+                "--invert requires region labels (start < end), not point labels (start == end)."
+            )
+        if media_duration is None or media_duration <= 0:
+            raise PlanningError(
+                "Point labels require a known media duration (provide an input media file)."
+            )
+        if labels[0].start > MIN_SEGMENT_SEC:
+            segments.append(Segment(start=0.0, end=min(labels[0].start, media_duration), label=""))
+        for idx, lbl in enumerate(labels):
+            start = max(0.0, min(lbl.start, media_duration))
+            next_start = labels[idx + 1].start if idx + 1 < len(labels) else media_duration
+            end = max(start, min(next_start, media_duration))
+            if end - start > MIN_SEGMENT_SEC:
+                segments.append(Segment(start=start, end=end, label=lbl.title))
+    else:
+        for lbl in labels:
+            if lbl.is_point:
+                warnings.append(
+                    f"Skipping point label {lbl.title!r} at {lbl.start:.3f}s in a region-label track."
+                )
+                continue
+            start = max(0.0, lbl.start)
+            end = lbl.end
+            if media_duration is not None:
+                if start >= media_duration:
+                    warnings.append(
+                        f"Skipping label {lbl.title!r} ({start:.3f}s..{end:.3f}s) past media end ({media_duration:.3f}s)."
+                    )
+                    continue
+                end = min(end, media_duration)
+            if end - start > MIN_SEGMENT_SEC:
+                segments.append(Segment(start=start, end=end, label=lbl.title))
+
+        if invert:
+            if media_duration is None or media_duration <= 0:
+                raise PlanningError("Cannot use --invert without a known media duration.")
+            segments = _invert_segments(segments, media_duration)
+
+    if not segments:
+        raise PlanningError("Resulting export plan has no non-empty segments.")
+
+    return ExportPlan(
+        mode="labels",
+        segments=segments,
+        warnings=warnings,
+        source_description=f"label track {label_track.index} ({label_track.name!r}, {len(labels)} label(s))",
+    )
+
+
+def build_export_plan(
+    project: AudacityProjectInfo,
+    *,
+    media_duration: float | None = None,
+    mode: str = "auto",
+    track: str | None = None,
+    label_track: str | None = None,
+    invert: bool = False,
+) -> ExportPlan:
+    """Build a validated lossless cut plan from a parsed Audacity project or labels file."""
+    warnings: list[str] = []
+
+    if project.has_autosave and not project.used_autosave:
+        warnings.append(
+            "Project contains an autosave document (unsaved changes in Audacity). "
+            "Save in Audacity or pass --autosave to use the autosaved state."
+        )
+
+    if mode not in ("auto", "clips", "labels"):
+        raise PlanningError(f"Unsupported mode: {mode!r}")
+
+    resolved_mode = mode
+    if resolved_mode == "auto":
+        if project.source_kind == "labels_txt":
+            resolved_mode = "labels"
+        else:
+            has_labels = any(bool(lt.labels) for lt in project.label_tracks)
+            audible_waves = [t for t in _audible_wave_tracks(project) if t.clips]
+            has_waves = bool(audible_waves)
+            if track is not None:
+                resolved_mode = "clips"
+            elif label_track is not None or (
+                has_labels and (not has_waves or not _has_clip_edits(audible_waves[0]))
+            ):
+                resolved_mode = "labels"
+            elif has_waves:
+                resolved_mode = "clips"
+                if has_labels:
+                    warnings.append(
+                        "Project has both edited clips and labels; defaulting to --mode clips. "
+                        "Pass --mode labels to cut using the label track instead."
+                    )
+            elif has_labels:
+                resolved_mode = "labels"
+            else:
+                raise PlanningError("Project contains neither audible clips nor labels.")
+
+    if resolved_mode == "clips":
+        return _plan_from_clips(project, media_duration, track, invert, warnings)
+    return _plan_from_labels(project, media_duration, label_track, invert, warnings)
