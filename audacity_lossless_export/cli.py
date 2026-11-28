@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .aup import AudacityProjectInfo, ProjectParseError, load_project
+from .discover import MediaDiscoveryError, discover_media_file
 from .ffmpeg import (
     FFmpegError,
     export_concat,
@@ -15,6 +16,7 @@ from .ffmpeg import (
     map_project_tags,
     probe_media,
 )
+from .pipe import PipeError, load_live_project
 from .planner import PlanningError, build_export_plan
 
 
@@ -61,11 +63,18 @@ def _print_inspection(project: AudacityProjectInfo) -> None:
                 flags.append(f"effects={len(track.active_effects)}")
             print(f"  [{track.index}] {track.name!r} ({', '.join(flags)})")
             for idx, clip in enumerate(track.clips, start=1):
+                if clip.has_sequence_info:
+                    detail = (
+                        f"(seq={clip.sequence_duration:.3f}s, "
+                        f"trimL={clip.trim_left:.3f}s, trimR={clip.trim_right:.3f}s)"
+                    )
+                else:
+                    detail = "(live timeline bounds)"
                 print(
                     f"      clip {idx}: {clip.name!r} "
                     f"source=[{_fmt_time(clip.source_start)} .. {_fmt_time(clip.source_end)}] "
                     f"timeline=[{_fmt_time(clip.play_start)} .. {_fmt_time(clip.play_end)}] "
-                    f"(seq={clip.sequence_duration:.3f}s, trimL={clip.trim_left:.3f}s, trimR={clip.trim_right:.3f}s)"
+                    f"{detail}"
                 )
 
     if project.label_tracks:
@@ -90,20 +99,46 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="audacity-lossless-export",
         description=(
-            "Export cuts/splits from an Audacity project (.aup3/.aup4/.aup) or exported "
-            "label file (.txt) using FFmpeg stream copy (-c copy) without re-encoding."
+            "Export cuts/splits from an Audacity project (.aup3/.aup4/.aup), exported "
+            "label file (.txt), or live Audacity 3 session (--live) using FFmpeg stream copy "
+            "(-c copy) without re-encoding. Automatically detects the original media file "
+            "from Audacity's RecentFiles / config when omitted."
         ),
     )
     parser.add_argument(
         "project",
         type=Path,
-        help="Path to Audacity project (.aup3, .aup4, .aup) or exported labels (.txt).",
+        nargs="?",
+        help=(
+            "Path to Audacity project (.aup3, .aup4, .aup) or exported labels (.txt). "
+            "Omit when using --live."
+        ),
     )
     parser.add_argument(
         "media",
         type=Path,
         nargs="?",
-        help="Path to the original compressed audio/video file (required unless --inspect).",
+        help=(
+            "Path to the original compressed audio/video file. If omitted, automatically "
+            "detected from Audacity's RecentFiles, config directories, and running process."
+        ),
+    )
+    parser.add_argument(
+        "-i",
+        "--media",
+        dest="media_opt",
+        type=Path,
+        help="Explicitly specify the original media file (useful with --live).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Read tracks, clips, labels, and RecentFiles directly from a running Audacity 3 via mod-script-pipe.",
+    )
+    parser.add_argument(
+        "--audacity-cfg",
+        type=Path,
+        help="Path to Audacity's audacity.cfg for original-file auto-detection.",
     )
     parser.add_argument(
         "-o",
@@ -210,23 +245,67 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.live and args.project is not None:
+        parser.error(
+            "cannot combine --live with a positional project path (use -i/--media to pass a media file)"
+        )
+    if not args.live and args.project is None:
+        parser.error(
+            "provide a project/labels file path, or pass --live for a running Audacity 3 session"
+        )
+    if args.media is not None and args.media_opt is not None:
+        parser.error("specify the media file either positionally or with -i/--media, not both")
+
+    extra_recent_files: list[Path] = []
+    extra_dirs: list[Path] = []
+
     try:
-        project = load_project(args.project, use_autosave=args.autosave)
-    except (FileNotFoundError, ProjectParseError, OSError) as exc:
+        if args.live:
+            project, extra_recent_files, extra_dirs = load_live_project()
+        else:
+            assert args.project is not None
+            project = load_project(args.project, use_autosave=args.autosave)
+    except (FileNotFoundError, ProjectParseError, PipeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    media_path: Path | None = args.media_opt or args.media
+    discovered_reason: str | None = None
+
     if args.inspect:
         _print_inspection(project)
-        if args.media is None:
+        if media_path is None:
+            try:
+                found = discover_media_file(
+                    project,
+                    extra_recent_files=extra_recent_files,
+                    extra_dirs=extra_dirs,
+                    audacity_cfg=args.audacity_cfg,
+                    ffprobe_bin=args.ffprobe,
+                )
+                print(f"\nAuto-detected media: {found.path} ({found.reason})")
+            except MediaDiscoveryError:
+                pass
             return 0
         print()
 
-    if args.media is None:
-        parser.error("the following argument is required: media (unless --inspect is specified)")
+    if media_path is None:
+        try:
+            found = discover_media_file(
+                project,
+                extra_recent_files=extra_recent_files,
+                extra_dirs=extra_dirs,
+                audacity_cfg=args.audacity_cfg,
+                ffprobe_bin=args.ffprobe,
+            )
+            media_path = found.path
+            discovered_reason = found.reason
+        except MediaDiscoveryError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     try:
-        media_info = probe_media(args.media, ffprobe_bin=args.ffprobe)
+        media_info = probe_media(media_path, ffprobe_bin=args.ffprobe)
     except (FileNotFoundError, FFmpegError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -257,6 +336,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: aborting due to warnings (--strict).", file=sys.stderr)
         return 2
 
+    if discovered_reason is not None:
+        print(f"Auto-detected media: {media_info.path} ({discovered_reason})")
+
     codecs = ", ".join(f"{s.codec_type}:{s.codec_name}" for s in media_info.streams) or "unknown"
     dur_str = _fmt_time(media_info.duration) if media_info.duration is not None else "unknown"
     print(f"Input media: {media_info.path} (duration={dur_str}, streams={codecs})")
@@ -270,6 +352,12 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  {idx:02d}. [{_fmt_time(seg.start)} .. {_fmt_time(seg.end)}] "
             f"({_fmt_time(seg.duration)}){label_part}"
+        )
+
+    if project.source_kind == "live_pipe" and plan.mode == "clips":
+        print(
+            "Note: --live clips mode uses timeline [start..end] (accurate with Split Delete / "
+            "Ctrl+Alt+K without moving clips; for moved/trimmed clips, save .aup3 and pass it)."
         )
 
     if args.inspect:

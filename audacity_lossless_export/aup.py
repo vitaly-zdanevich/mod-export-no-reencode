@@ -65,6 +65,7 @@ class WaveClipInfo:
     cent_shift: int = 0
     stretch_ratio: float = 1.0
     envelope_points: list[tuple[float, float]] = field(default_factory=list)
+    has_sequence_info: bool = True
 
     @property
     def sequence_duration(self) -> float:

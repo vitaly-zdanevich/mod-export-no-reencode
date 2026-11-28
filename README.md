@@ -17,9 +17,16 @@ Audacity decodes every imported file (MP3, M4A/AAC, Opus, Ogg Vorbis, etc.) into
 
 ## How to use
 
-Run directly from the repository:
+Run directly from the repository — **no original media path required** in most cases (the original file is auto-detected from Audacity's `RecentFiles`, config directories, or running process):
 
 ```sh
+# 1. Live running Audacity 3 (via mod-script-pipe) — zero paths needed!
+./audacity-lossless-export --live
+
+# 2. Saved (or open --autosave) .aup3/.aup project — auto-finds the original audio file
+./audacity-lossless-export project.aup3
+
+# 3. Explicit original media path (optional override)
 ./audacity-lossless-export project.aup3 original.mp3
 ```
 
@@ -27,50 +34,62 @@ Or install into your environment:
 
 ```sh
 pip install -e .
-audacity-lossless-export project.aup3 original.mp3
+audacity-lossless-export --live
 ```
 
 ### Common examples
 
 ```sh
-# Inspect tracks, clips, labels, and metadata tags without exporting
+# Live Audacity 3: remove sections using Split Delete (Ctrl+Alt+K) without moving clips, then run:
+./audacity-lossless-export --live
+
+# Live Audacity 3: mark sections to remove with region labels (Ctrl+B), then cut them out
+./audacity-lossless-export --live --mode labels --invert
+
+# Saved project: inspect tracks, clips, labels, tags, and auto-detected source media
 ./audacity-lossless-export project.aup3 --inspect
 
-# Export non-destructive split/trimmed clips into a single file without re-encoding
-./audacity-lossless-export project.aup3 original.mp3 -o trimmed.mp3
+# Saved project: export non-destructive split/trimmed/reordered clips without re-encoding
+./audacity-lossless-export project.aup3 -o trimmed.mp3
 
 # Mark sections to REMOVE with region labels (Ctrl+B), then cut them out
-./audacity-lossless-export project.aup3 original.m4a --mode labels --invert -o clean.m4a
+./audacity-lossless-export project.aup3 --mode labels --invert -o clean.m4a
 
 # Split an album or recording into separate files from a Label Track (or labels.txt)
-./audacity-lossless-export project.aup3 recording.opus --mode labels --split -o tracks/
+./audacity-lossless-export project.aup3 --mode labels --split -o tracks/
 ./audacity-lossless-export labels.txt recording.mp3 --split -o tracks/
 
 # Preview the planned cut list and exact FFmpeg commands without writing files
-./audacity-lossless-export project.aup3 original.mp3 --dry-run
+./audacity-lossless-export project.aup3 --dry-run
 
 # Read unsaved edits while Audacity still has the project open
-./audacity-lossless-export project.aup3 original.mp3 --autosave
+./audacity-lossless-export project.aup3 --autosave
 
 # Apply metadata tags edited in Audacity on top of the original file's tags
-./audacity-lossless-export project.aup3 original.mp3 --apply-project-tags -o tagged.mp3
+./audacity-lossless-export project.aup3 --apply-project-tags -o tagged.mp3
 
 # Abort if any non-copyable edit or destructive sequence mismatch is detected
-./audacity-lossless-export project.aup3 original.mp3 --strict
+./audacity-lossless-export project.aup3 --strict
 ```
 
 ### Recommended Audacity workflows
 
-Because `.aup3` / `.aup` projects do **not** record the path of the imported source file, you always pass both the project (or exported label file) and the original compressed file.
+Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacity 3 immediately flushes every opened/imported file's full path to `RecentFiles` in `audacity.cfg` (and names the track after the file stem). This tool matches the track/clip stem against `RecentFiles`, last-used Open/Import directories, `/proc/<pid>/cmdline` (Linux), and `ffprobe` duration — so you rarely need to pass the original file path manually.
 
-1. **Label Track workflow (most reliable):**
+1. **Live Audacity 3 workflow (`--live`, zero files to save or pass):**
+   - Enable `mod-script-pipe` once in Audacity 3 (*Preferences > Modules > mod-script-pipe = Enabled*, then restart Audacity).
+   - Open your audio file in Audacity and either:
+     - Use **Split Delete (`Ctrl+Alt+K`)** to cut out unwanted sections without moving remaining clips (keeping timeline `[start, end]` aligned with the original file), or
+     - Mark regions with a **Label Track (`Ctrl+B`)**.
+   - Run `./audacity-lossless-export --live` (or `--live --mode labels --invert`).
+2. **Label Track workflow (most reliable for `.aup3` / `.txt`):**
    - Import the original audio file in Audacity and leave the audio track untouched.
    - Add a Label Track (`Ctrl+B`) to mark:
      - **Regions to keep** -> `--mode labels` (concatenated) or `--mode labels --split` (separate files),
      - **Regions to remove** (ads, mistakes, dead air) -> `--mode labels --invert`, or
      - **Split points** (point labels) -> `--mode labels --split`.
    - Save the `.aup3` project (or export *File > Export > Export Labels...* to `.txt`).
-2. **Non-destructive Clip workflow:**
+3. **Non-destructive Clip workflow (`.aup3` / `.aup` with full move/reorder/trim support):**
    - Import a single audio file into Audacity.
    - Use only **Split** (`Ctrl+I`), **edge trimming** (dragging clip edges), **Delete Clip**, and **reordering**.
    - Avoid destructive Delete/Cut (`Backspace` / `Delete` / `Ctrl+K`) inside a clip — Audacity splices the internal PCM sequence directly and drops the mapping to the original file's timestamps. The CLI detects this by comparing the clip sequence length against `ffprobe`'s duration and emits a warning.
@@ -79,8 +98,10 @@ Because `.aup3` / `.aup` projects do **not** record the path of the imported sou
 
 | Option | Description |
 | --- | --- |
-| `project` | Audacity `.aup3`, `.aup4`, `.aup` project, or exported labels `.txt` |
-| `media` | Original compressed audio/video file (optional with `--inspect`) |
+| `project` | Audacity `.aup3`, `.aup4`, `.aup` project, or exported labels `.txt` (omit with `--live`) |
+| `media` / `-i`, `--media` | Original compressed audio/video file (optional — auto-detected when omitted) |
+| `--live` | Read tracks, clips, labels, and `RecentFiles` directly from running Audacity 3 via `mod-script-pipe` |
+| `--audacity-cfg <path>` | Override path to Audacity's `audacity.cfg` for original-file auto-detection |
 | `-o`, `--output` | Output file path (concat mode) or output directory (`--split` mode) |
 | `--mode auto\|clips\|labels` | Source of intervals (default: `auto`) |
 | `--track <idx\|name>` | Select a specific wave track in `clips` mode |
@@ -90,7 +111,7 @@ Because `.aup3` / `.aup` projects do **not** record the path of the imported sou
 | `--autosave` | Read the `.aup3`/`.aup4` `autosave` table instead of `project` |
 | `--apply-project-tags` | Overlay Audacity `<tags>` onto output metadata |
 | `--audio-only` / `--all-streams` | Control FFmpeg `-map` stream selection |
-| `--inspect` | Print parsed tracks, clips, labels, and tags and exit |
+| `--inspect` | Print parsed tracks, clips, labels, tags, and auto-detected media and exit |
 | `--dry-run` | Print cut plan and FFmpeg commands without running FFmpeg |
 | `--strict` | Exit with code 2 if any warning is emitted |
 | `-y`, `--overwrite` | Allow overwriting existing output file(s) |
@@ -98,15 +119,19 @@ Because `.aup3` / `.aup` projects do **not** record the path of the imported sou
 
 ## How it works
 
-1. **Parsing Audacity projects (`audacity_lossless_export/aup.py`):**
+1. **Parsing Audacity projects or live sessions (`audacity_lossless_export/aup.py`, `pipe.py`):**
    - **`.aup3` / `.aup4`:** Opened read-only with Python's built-in `sqlite3`. The `dict` and `doc` blobs from the `project` (or `autosave`) table are decoded with a pure-Python implementation of Audacity's binary XML serializer (`ProjectSerializer::Decode`), supporting UTF-8/UTF-16/UTF-32 character widths, dictionary `FT_Push`/`FT_Pop` scopes, all typed attributes, and stereo `<wavetrack linked="1">` pair deduplication.
    - **`.aup`:** Parsed via `xml.etree.ElementTree` into the same internal tree.
    - **`.txt`:** Parses Audacity's tab-separated `start`, `end`, `[title]` label exports (skipping optional spectral `\` continuation lines).
-2. **Planning & validation (`audacity_lossless_export/planner.py`):**
+   - **`--live` (`mod-script-pipe`):** Connects directly to a running Audacity 3 instance over its named pipes (`/tmp/audacity_script_pipe.{to,from}.<uid>` on Linux/macOS, `\\.\pipe\{To,From}SrvPipe` on Windows) and queries `GetInfo: Type=Tracks|Clips|Labels Format=JSON` plus `GetPreference: Name="RecentFiles/file01..24"`.
+2. **Automatic original-file discovery (`audacity_lossless_export/discover.py`):**
+   - When the original media path is omitted, collects expected stems from the wave track/clip names (which Audacity sets to the imported filename stem) and searches, in priority order: running Audacity command-line arguments (`/proc/<pid>/cmdline` on Linux), Audacity `RecentFiles` (newest first, from `mod-script-pipe` or `audacity.cfg`), and last-used Import/Open/project directories.
+   - Cross-checks candidates against `ffprobe` duration when clip `sequence_duration` is known, disambiguating identically named files and even recovering renamed tracks.
+3. **Planning & validation (`audacity_lossless_export/planner.py`):**
    - In **clips mode**, audible wave tracks are selected using Audacity's solo/mute rules. Clips are ordered by timeline playback position (`offset + trimLeft`), and each clip's source-file range is computed as `[trimLeft, numsamples / rate - trimRight]`.
    - In **labels mode**, region labels map directly to `[t, t1]` (or their complement when `--invert` is set), and point labels act as split boundaries.
    - Non-copyable edits — active master/track realtime effects, track gain != 1.0 or pan != 0.0, pitch/speed stretching, non-unity clip envelopes, timeline gaps/overlaps, and sequence-vs-media duration mismatches from destructive cuts — produce explicit warnings (and fail under `--strict`).
-3. **Stream-copy execution (`audacity_lossless_export/ffmpeg.py`):**
+4. **Stream-copy execution (`audacity_lossless_export/ffmpeg.py`):**
    - Probes the source media with `ffprobe` for duration, codecs, and stream dispositions. When the only video stream is embedded album cover art (`attached_pic`), audio-only mapping (`-map 0:a`) is chosen by default so single-frame cover streams do not break FFmpeg's concat muxer (override with `--all-streams`).
    - **Single segment:** runs a single `ffmpeg -ss ... -to ... -i input -c copy -avoid_negative_ts make_zero output`.
    - **Multiple segments (concat):** extracts each kept segment losslessly into a temporary directory, writes an escaped `ffconcat` list, and runs `ffmpeg -f concat -safe 0 -i concat.txt -i input -map 0 -map_metadata 1 -c copy output` to preserve original metadata.

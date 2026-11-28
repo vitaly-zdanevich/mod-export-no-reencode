@@ -203,7 +203,7 @@ def _plan_from_clips(
                 "envelopes are ignored during stream copy."
             )
 
-        if media_duration is not None and clip.sequence_duration > 0:
+        if media_duration is not None and clip.has_sequence_info and clip.sequence_duration > 0:
             diff = abs(clip.sequence_duration - media_duration)
             if diff > DURATION_MISMATCH_TOLERANCE_SEC:
                 warnings.append(
@@ -215,7 +215,7 @@ def _plan_from_clips(
                     "or use --mode labels."
                 )
 
-        if idx > 0:
+        if idx > 0 and clip.has_sequence_info:
             prev = sorted_clips[idx - 1]
             gap = clip.play_start - prev.play_end
             if gap > 0.05:
