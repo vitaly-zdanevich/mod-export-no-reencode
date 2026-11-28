@@ -83,6 +83,36 @@ class SampleTest(unittest.TestCase):
                 },
             )
 
+    def test_counts_cpp_module_and_test_files_ignoring_comments(self) -> None:
+        sample_cpp = """\
+// Header comment
+/* Multi-line
+   block comment */
+int add(int a, int b) {
+    const char* s = "// not a comment";
+    return a + b + (s[0] != 0); // trailing comment
+}
+"""
+        sample_cpp_test = """\
+// Test comment
+int main() {
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "audacity3-module").mkdir()
+            (root / "audacity3-module" / "core.cpp").write_text(sample_cpp, encoding="utf-8")
+            (root / "audacity3-module" / "test_core.cpp").write_text(
+                sample_cpp_test, encoding="utf-8"
+            )
+            prod, tests = compute_counts(
+                root,
+                {"audacity3-module/core.cpp", "audacity3-module/test_core.cpp"},
+            )
+            self.assertEqual(prod, {"audacity3-module/core.cpp": 4})
+            self.assertEqual(tests, {"audacity3-module/test_core.cpp": 3})
+
     def test_badge_svg_is_pure_ascii_and_contains_formatted_count(self) -> None:
         svg = badge_svg(4812, scope="production")
         self.assertTrue(svg.isascii())

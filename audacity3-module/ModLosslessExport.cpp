@@ -1,0 +1,389 @@
+/**********************************************************************
+
+  Audacity 3 Native Module: mod-lossless-export
+
+  Adds "File > Export Lossless (No Re-encoding)" menu entries that
+  inspect live in-memory WaveClips / LabelTracks, automatically detect
+  the original imported media file (via UndoManager, RecentFiles, and
+  GetInitialImportPath — zero prompts in the common case), and execute
+  FFmpeg stream copy (-c copy) without re-encoding.
+
+**********************************************************************/
+
+#include "LosslessCore.h"
+
+#include <cmath>
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <wx/dirdlg.h>
+#include <wx/filedlg.h>
+#include <wx/filename.h>
+#include <wx/string.h>
+
+#include "BasicUI.h"
+#include "CommandContext.h"
+#include "CommandFlag.h"
+#include "Envelope.h"
+#include "LabelTrack.h"
+#include "MenuRegistry.h"
+#include "ModuleConstants.h"
+#include "Prefs.h"
+#include "Project.h"
+#include "RealtimeEffectList.h"
+#include "RealtimeEffectState.h"
+#include "Tags.h"
+#include "Track.h"
+#include "UndoManager.h"
+#include "WaveClip.h"
+#include "WaveTrack.h"
+
+#ifndef AUDACITY_VERSION_STRING
+#error "AUDACITY_VERSION_STRING must be defined (e.g. L\"3.7.7\")"
+#endif
+
+DEFINE_VERSION_CHECK
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string toUtf8(const wxString& s) {
+    const auto buf = s.ToUTF8();
+    return buf.data() ? std::string(buf.data(), buf.length()) : std::string{};
+}
+
+wxString fromUtf8(const std::string& s) {
+    return wxString::FromUTF8(s.data(), s.size());
+}
+
+TranslatableString verbatim(const std::string& s) {
+    return Verbatim(fromUtf8(s));
+}
+
+std::vector<std::string> collectActiveEffects(const RealtimeEffectList& list) {
+    std::vector<std::string> active;
+    if (!list.IsActive()) {
+        return active;
+    }
+    const size_t count = list.GetStatesCount();
+    for (size_t i = 0; i < count; ++i) {
+        const auto state = list.GetStateAt(i);
+        if (state && state->IsEnabled()) {
+            active.push_back(toUtf8(state->GetID()));
+        }
+    }
+    return active;
+}
+
+lossless::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
+    lossless::ProjectSnapshot snap;
+    snap.projectName = toUtf8(project.GetProjectName());
+    snap.initialImportPath = toUtf8(project.GetInitialImportPath());
+    snap.masterActiveEffects = collectActiveEffects(RealtimeEffectList::Get(project));
+
+    // Read UndoManager descriptions (newest first): contains "Imported '/full/path/to/file.mp3'"
+    auto& undo = UndoManager::Get(project);
+    undo.VisitStates(
+        [&](const UndoStackElem& elem) {
+            snap.undoDescriptions.push_back(toUtf8(elem.description.Translation()));
+        },
+        true);
+
+    // Read RecentFiles from gPrefs (highest fileNN = newest)
+    if (gPrefs) {
+        std::vector<std::string> recentForward;
+        int misses = 0;
+        for (int idx = 1; idx <= 24; ++idx) {
+            wxString val;
+            const wxString key = wxString::Format(wxT("/RecentFiles/file%02d"), idx);
+            if (gPrefs->Read(key, &val) && !val.empty()) {
+                recentForward.push_back(toUtf8(val));
+                misses = 0;
+            } else if (++misses >= 2) {
+                break;
+            }
+        }
+        for (auto it = recentForward.rbegin(); it != recentForward.rend(); ++it) {
+            snap.recentFiles.push_back(*it);
+        }
+
+        const char* dirKeys[] = {
+            "/Directories/Import/LastUsed",
+            "/Directories/Open/LastUsed",
+            "/Directories/Import/Default",
+            "/Directories/Open/Default",
+        };
+        for (const char* key : dirKeys) {
+            wxString val;
+            if (gPrefs->Read(wxString::FromUTF8(key), &val) && !val.empty()) {
+                snap.searchDirs.push_back(toUtf8(val));
+            }
+        }
+    }
+
+    // Read metadata tags
+    const auto& tags = Tags::Get(project);
+    for (const auto& [name, value] : tags.GetRange()) {
+        snap.tags.emplace_back(toUtf8(name), toUtf8(value));
+    }
+
+    // Read WaveTracks and LabelTracks
+    auto& tracks = TrackList::Get(project);
+    int waveIdx = 0;
+    int labelIdx = 0;
+    for (auto* track : tracks) {
+        track->TypeSwitch(
+            [&](WaveTrack& wt) {
+                lossless::TrackData td;
+                td.index = waveIdx++;
+                td.name = toUtf8(wt.GetName());
+                td.rate = wt.GetRate();
+                td.channels = static_cast<int>(wt.NChannels());
+                td.mute = wt.GetMute();
+                td.solo = wt.GetSolo();
+                td.gain = static_cast<double>(wt.GetVolume());
+                td.pan = static_cast<double>(wt.GetPan());
+                td.activeEffects = collectActiveEffects(RealtimeEffectList::Get(wt));
+
+                for (const auto& clip : wt.Intervals()) {
+                    if (!clip) {
+                        continue;
+                    }
+                    lossless::ClipData cd;
+                    cd.name = toUtf8(clip->GetName());
+                    cd.offset = clip->GetSequenceStartTime();
+                    cd.trimLeft = clip->GetTrimLeft();
+                    cd.trimRight = clip->GetTrimRight();
+                    cd.numSamples = clip->GetSequenceSamplesCount().as_long_long();
+                    cd.sampleRate = static_cast<double>(clip->GetRate());
+                    cd.centShift = clip->GetCentShift();
+                    cd.stretchRatio = clip->GetStretchRatio();
+
+                    const auto& env = clip->GetEnvelope();
+                    const size_t nPts = env.GetNumberOfPoints();
+                    for (size_t k = 0; k < nPts; ++k) {
+                        if (std::abs(env[static_cast<int>(k)].GetVal() - 1.0) > 1e-6) {
+                            cd.hasNonUnityEnvelope = true;
+                            break;
+                        }
+                    }
+                    td.clips.push_back(std::move(cd));
+                }
+                snap.waveTracks.push_back(std::move(td));
+            },
+            [&](LabelTrack& lt) {
+                lossless::LabelTrackData ltd;
+                ltd.index = labelIdx++;
+                ltd.name = toUtf8(lt.GetName());
+                for (const auto& lbl : lt.GetLabels()) {
+                    double t0 = lbl.getT0();
+                    double t1 = lbl.getT1();
+                    if (t1 < t0) {
+                        std::swap(t0, t1);
+                    }
+                    ltd.labels.push_back({t0, t1, toUtf8(lbl.title)});
+                }
+                snap.labelTracks.push_back(std::move(ltd));
+            });
+    }
+
+    return snap;
+}
+
+void showInfo(const std::string& title, const std::string& message, BasicUI::Icon icon) {
+    BasicUI::ShowMessageBox(
+        verbatim(message),
+        BasicUI::MessageBoxOptions{}
+            .Caption(verbatim(title))
+            .IconStyle(icon)
+            .ButtonStyle(BasicUI::Button::Ok));
+}
+
+bool confirmWarnings(const std::string& title, const std::vector<std::string>& warnings) {
+    std::ostringstream oss;
+    oss << "Stream copy (-c copy) warnings:\n\n";
+    for (const auto& w : warnings) {
+        oss << "- " << w << "\n";
+    }
+    oss << "\nContinue lossless export anyway?";
+    const auto res = BasicUI::ShowMessageBox(
+        verbatim(oss.str()),
+        BasicUI::MessageBoxOptions{}
+            .Caption(verbatim(title))
+            .IconStyle(BasicUI::Icon::Warning)
+            .ButtonStyle(BasicUI::Button::YesNo));
+    return res == BasicUI::MessageBoxResult::Yes;
+}
+
+void runLosslessExport(
+    AudacityProject& project,
+    lossless::ExportMode mode,
+    bool invert,
+    bool split) {
+    const std::string kTitle = "Export Lossless (FFmpeg -c copy)";
+    const auto snap = captureProjectSnapshot(project);
+
+    // 1. Auto-detect original media file (zero prompt in the common case)
+    std::string mediaPath;
+    std::string detectedReason;
+    if (const auto found = lossless::discoverMediaFile(snap)) {
+        mediaPath = found->path;
+        detectedReason = found->reason;
+    } else {
+        wxString startDir;
+        if (!snap.initialImportPath.empty()) {
+            startDir = fromUtf8(snap.initialImportPath);
+        } else if (!snap.searchDirs.empty()) {
+            startDir = fromUtf8(snap.searchDirs[0]);
+        }
+        wxFileDialog openDlg(
+            nullptr,
+            wxT("Select original compressed media file for lossless export"),
+            startDir,
+            wxEmptyString,
+            wxT("Media files|*.mp3;*.m4a;*.aac;*.opus;*.ogg;*.flac;*.wav;*.mp4;*.mkv;*.webm;*.mp2;*.wma;*.ac3;*.mka|All files|*.*"),
+            wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (openDlg.ShowModal() != wxID_OK) {
+            return;
+        }
+        mediaPath = toUtf8(openDlg.GetPath());
+        detectedReason = "selected manually";
+    }
+
+    // 2. Probe source media via ffprobe
+    const auto probe = lossless::probeMedia(mediaPath);
+    if (!probe.ok()) {
+        showInfo(kTitle, probe.error, BasicUI::Icon::Error);
+        return;
+    }
+
+    // 3. Build & validate export plan
+    auto plan = lossless::buildExportPlan(snap, probe.duration, mode, invert);
+    if (!plan.ok()) {
+        showInfo(kTitle, plan.error, BasicUI::Icon::Error);
+        return;
+    }
+    if (probe.hasAttachedPic) {
+        plan.warnings.push_back(
+            "Input contains embedded cover art (attached_pic); mapping audio only (-map 0:a) "
+            "for reliable stream-copy muxing.");
+    }
+    if (!plan.warnings.empty() && !confirmWarnings(kTitle, plan.warnings)) {
+        return;
+    }
+
+    const fs::path srcPath(mediaPath);
+    const std::string ext = srcPath.extension().string();
+    const std::string stem = srcPath.stem().string();
+    const std::string parentDir = srcPath.parent_path().string();
+
+    // 4. Ask for output destination and execute ffmpeg -c copy
+    if (split) {
+        const fs::path defaultDir = srcPath.parent_path() / (stem + "_splits");
+        wxDirDialog dirDlg(
+            nullptr,
+            wxT("Select output folder for lossless split files"),
+            fromUtf8(parentDir),
+            wxDD_DEFAULT_STYLE);
+        if (dirDlg.ShowModal() != wxID_OK) {
+            return;
+        }
+        const std::string outDir = toUtf8(dirDlg.GetPath());
+        const auto [written, err] =
+            lossless::exportSplit(probe, plan.segments, outDir, snap.tags, true);
+        if (!err.empty()) {
+            showInfo(kTitle, err, BasicUI::Icon::Error);
+            return;
+        }
+        std::ostringstream msg;
+        msg << "Exported " << written.size() << " lossless file(s) without re-encoding.\n\n"
+            << "Source: " << mediaPath << " (" << detectedReason << ")\n"
+            << "Codec: " << probe.audioCodec << "\n"
+            << "Folder: " << outDir;
+        showInfo(kTitle, msg.str(), BasicUI::Icon::Information);
+        return;
+    }
+
+    const std::string defaultName = stem + "_lossless" + ext;
+    const std::string wildcard =
+        ext.size() > 1 ? ("Same format (*" + ext + ")|*" + ext + "|All files|*.*") : "All files|*.*";
+    wxFileDialog saveDlg(
+        nullptr,
+        wxT("Export Lossless Audio (No Re-encoding)"),
+        fromUtf8(parentDir),
+        fromUtf8(defaultName),
+        fromUtf8(wildcard),
+        wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (saveDlg.ShowModal() != wxID_OK) {
+        return;
+    }
+    const std::string outFile = toUtf8(saveDlg.GetPath());
+
+    const std::string err =
+        lossless::exportConcat(probe, plan.segments, outFile, snap.tags, true);
+    if (!err.empty()) {
+        showInfo(kTitle, err, BasicUI::Icon::Error);
+        return;
+    }
+
+    std::ostringstream msg;
+    msg << "Exported losslessly without re-encoding!\n\n"
+        << "Source: " << mediaPath << " (" << detectedReason << ")\n"
+        << "Output: " << outFile << "\n"
+        << "Codec: " << probe.audioCodec << "\n"
+        << "Segments: " << plan.segments.size() << " (" << plan.sourceDescription << ")\n"
+        << "Duration: ~" << lossless::formatTime(plan.totalDuration());
+    showInfo(kTitle, msg.str(), BasicUI::Icon::Information);
+}
+
+void OnExportLosslessAuto(const CommandContext& context) {
+    runLosslessExport(context.project, lossless::ExportMode::Auto, false, false);
+}
+
+void OnExportLosslessRemoveLabels(const CommandContext& context) {
+    runLosslessExport(context.project, lossless::ExportMode::Labels, true, false);
+}
+
+void OnExportLosslessSplit(const CommandContext& context) {
+    runLosslessExport(context.project, lossless::ExportMode::Auto, false, true);
+}
+
+void RegisterMenuItems() {
+    using namespace MenuRegistry;
+    static AttachedItem sAttachment{
+        Menu(
+            wxT("ExportLossless"),
+            XXO("Export &Lossless (No Re-encoding)"),
+            Command(
+                wxT("ExportLosslessAuto"),
+                XXO("Export &Lossless (FFmpeg -c copy)..."),
+                OnExportLosslessAuto,
+                AlwaysEnabledFlag),
+            Command(
+                wxT("ExportLosslessRemoveLabels"),
+                XXO("Export Lossless — &Remove Labeled Regions..."),
+                OnExportLosslessRemoveLabels,
+                AlwaysEnabledFlag),
+            Command(
+                wxT("ExportLosslessSplit"),
+                XXO("Export Lossless — &Split to Files..."),
+                OnExportLosslessSplit,
+                AlwaysEnabledFlag)),
+        Placement{wxT("File/Import-Export"), {OrderingHint::After, wxT("Export")}}};
+}
+
+} // namespace
+
+extern "C" {
+
+DLL_API int ModuleDispatch(ModuleDispatchTypes type) {
+    if (type == ModuleInitialize) {
+        RegisterMenuItems();
+    }
+    return 1;
+}
+
+} // extern "C"

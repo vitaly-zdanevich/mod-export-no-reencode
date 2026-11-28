@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+audacity3-module/build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

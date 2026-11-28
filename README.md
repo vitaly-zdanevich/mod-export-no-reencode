@@ -4,7 +4,7 @@
 [![Production code](docs/badges/production-code.svg)](audacity_lossless_export)
 [![Test code](docs/badges/test-code.svg)](tests)
 
-Standalone, zero-dependency Python CLI that reads cuts and splits from an Audacity project (`.aup3`, `.aup4`, legacy `.aup`) or an exported Audacity label track (`.txt`), and applies them to the original compressed media file using `ffmpeg -c copy` — **without re-encoding**.
+Standalone, zero-dependency Python CLI **and native Audacity 3 C++ module (`mod-lossless-export.so`)** that read cuts and splits from Audacity (`.aup3`/`.aup4`/`.aup`, exported label `.txt`, live `mod-script-pipe`, or directly inside Audacity 3's **File** menu) and apply them to the original compressed media file using `ffmpeg -c copy` — **without re-encoding**.
 
 ## Why
 
@@ -116,6 +116,24 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 | `--strict` | Exit with code 2 if any warning is emitted |
 | `-y`, `--overwrite` | Allow overwriting existing output file(s) |
 | `-v`, `--verbose` | Print FFmpeg commands as they run |
+
+### Native Audacity 3 GUI module (`File > Export Lossless (No Re-encoding)`)
+
+`audacity3-module/` builds a native C++ module (`mod-lossless-export.so`) that adds a real **File > Export Lossless (No Re-encoding)** submenu directly below **File > Export Audio...** inside Audacity 3:
+
+- **Export Lossless (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, and runs `ffmpeg -c copy`.
+- **Export Lossless — Remove Labeled Regions...** — cuts out labeled regions without re-encoding.
+- **Export Lossless — Split to Files...** — exports each clip/label segment to a separate stream-copied file.
+
+Build and install into your user Audacity modules directory (`~/.audacity-data/modules/` or `~/.local/share/audacity/modules/`):
+
+```sh
+./audacity3-module/build.sh --audacity-src ~/p/audacity --install
+```
+
+Then in Audacity 3: open **Edit > Preferences > Modules**, set **`mod-lossless-export`** to **Enabled**, and restart Audacity.
+
+*(Requirements for building the C++ module: `cmake`, C++17 compiler, `wx-config` for wxGTK 3.2, installed Audacity 3 `lib-*.so`, and an Audacity git clone/source tree matching your installed Audacity version. Note that Audacity 3 modules must match your installed Audacity major.minor ABI and be rebuilt when Audacity is upgraded.)*
 
 ## How it works
 
