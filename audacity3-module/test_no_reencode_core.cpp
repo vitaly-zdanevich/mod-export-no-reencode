@@ -98,6 +98,34 @@ int main() {
         CHECK(!plan.warnings.empty());
     }
 
+    // 4b. Timeline gap preserved as silence without warning
+    {
+        no_reencode::ProjectSnapshot snap;
+        no_reencode::TrackData td;
+        td.name = "audio";
+        td.rate = 44100.0;
+        // Clip 1 plays [0..2], Clip 2 plays [4..6] -> 2.0s timeline gap
+        td.clips.push_back({"Part 1", 0.0, 0.0, 4.0, 264600, 44100.0});
+        td.clips.push_back({"Part 2", 0.0, 4.0, 0.0, 264600, 44100.0});
+        snap.waveTracks.push_back(td);
+
+        const auto plan = no_reencode::buildExportPlan(
+            snap, 6.0, no_reencode::ExportMode::Clips, false, true);
+        CHECK(plan.ok());
+        CHECK(plan.warnings.empty());
+        CHECK(plan.segments.size() == 3);
+        CHECK(!plan.segments[0].isSilence);
+        CHECK(plan.segments[1].isSilence);
+        CHECK(std::abs(plan.segments[1].duration() - 2.0) < 1e-3);
+        CHECK(!plan.segments[2].isSilence);
+
+        const auto collapsed = no_reencode::buildExportPlan(
+            snap, 6.0, no_reencode::ExportMode::Clips, false, false);
+        CHECK(collapsed.ok());
+        CHECK(collapsed.warnings.empty());
+        CHECK(collapsed.segments.size() == 2);
+    }
+
     // 5. Labels + invert planning
     {
         no_reencode::ProjectSnapshot snap;
@@ -120,6 +148,9 @@ int main() {
         const auto probe = no_reencode::probeMedia(fixtureMp3.string());
         CHECK(probe.ok());
         CHECK(probe.audioCodec == "mp3");
+        CHECK(probe.sampleRate == 44100);
+        CHECK(probe.channels == 1);
+        CHECK(probe.bitRate >= 60000);
         CHECK(probe.duration.has_value());
         CHECK(std::abs(*probe.duration - 6.0) < 0.1);
 
@@ -132,8 +163,8 @@ int main() {
 
         const fs::path outConcat = tmpDir / "out.mp3";
         const std::vector<no_reencode::Segment> segs = {
-            {0.0, 2.0, "Part 1"},
-            {4.0, 6.0, "Part 2"},
+            {0.0, 2.0, "Part 1", false},
+            {4.0, 6.0, "Part 2", false},
         };
         const std::string err = no_reencode::exportConcat(
             probe, segs, outConcat.string(), {{"TITLE", "C++ No Re-encode"}}, true);
@@ -143,6 +174,22 @@ int main() {
         CHECK(outProbe.audioCodec == "mp3");
         CHECK(outProbe.duration.has_value());
         CHECK(std::abs(*outProbe.duration - 4.0) < 0.15);
+
+        // Real MP3 concat WITH 2.0s silence gap between clips
+        const fs::path outWithGap = tmpDir / "out_gap.mp3";
+        const std::vector<no_reencode::Segment> gapSegs = {
+            {0.0, 2.0, "Part 1", false},
+            {0.0, 2.0, "silence", true},
+            {4.0, 6.0, "Part 2", false},
+        };
+        const std::string gapErr = no_reencode::exportConcat(
+            probe, gapSegs, outWithGap.string(), {{"TITLE", "C++ Gap Silence"}}, true);
+        CHECK(gapErr.empty());
+        const auto gapProbe = no_reencode::probeMedia(outWithGap.string());
+        CHECK(gapProbe.ok());
+        CHECK(gapProbe.audioCodec == "mp3");
+        CHECK(gapProbe.duration.has_value());
+        CHECK(std::abs(*gapProbe.duration - 6.0) < 0.15);
 
         const fs::path splitDir = tmpDir / "splits";
         const auto [files, splitErr] = no_reencode::exportSplit(probe, segs, splitDir.string());

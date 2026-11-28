@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from .aup import AudacityProjectInfo, LabelTrackInfo, WaveTrackInfo
 
 MIN_SEGMENT_SEC = 1e-3
+GAP_THRESHOLD_SEC = 0.02
 DURATION_MISMATCH_TOLERANCE_SEC = 0.25
 
 
@@ -20,6 +21,7 @@ class Segment:
     end: float
     label: str = ""
     timeline_start: float | None = None
+    is_silence: bool = False
 
     @property
     def duration(self) -> float:
@@ -162,6 +164,7 @@ def _plan_from_clips(
     media_duration: float | None,
     track_selector: str | None,
     invert: bool,
+    preserve_gaps: bool,
     warnings: list[str],
 ) -> ExportPlan:
     track = _select_wave_track(project, track_selector, warnings)
@@ -189,6 +192,7 @@ def _plan_from_clips(
 
     sorted_clips = sorted(track.clips, key=lambda c: (c.play_start, c.play_end))
     segments: list[Segment] = []
+    prev_play_end: float | None = None
 
     for idx, clip in enumerate(sorted_clips):
         if clip.cent_shift != 0 or abs(clip.stretch_ratio - 1.0) > 1e-4:
@@ -215,27 +219,31 @@ def _plan_from_clips(
                     "or use --mode labels."
                 )
 
-        if idx > 0 and clip.has_sequence_info:
-            prev = sorted_clips[idx - 1]
-            gap = clip.play_start - prev.play_end
-            if gap > 0.05:
-                warnings.append(
-                    f"Gap of {gap:.3f}s between clips {idx} and {idx + 1} on the timeline; "
-                    "FFmpeg concat will join them back-to-back without inserting silence."
-                )
-            elif gap < -0.05:
-                warnings.append(
-                    f"Clips {idx} and {idx + 1} overlap by {-gap:.3f}s on the timeline."
-                )
-
         start = clip.source_start
         end = clip.source_end
         if media_duration is not None:
             end = min(end, media_duration)
         if end - start > MIN_SEGMENT_SEC:
+            if prev_play_end is not None:
+                gap = clip.play_start - prev_play_end
+                if gap > GAP_THRESHOLD_SEC and preserve_gaps and not invert:
+                    segments.append(
+                        Segment(
+                            start=0.0,
+                            end=gap,
+                            label="silence",
+                            timeline_start=prev_play_end,
+                            is_silence=True,
+                        )
+                    )
+                elif gap < -0.05:
+                    warnings.append(
+                        f"Clips {idx} and {idx + 1} overlap by {-gap:.3f}s on the timeline."
+                    )
             segments.append(
                 Segment(start=start, end=end, label=clip.name, timeline_start=clip.play_start)
             )
+            prev_play_end = clip.play_end
 
     if invert:
         effective_duration = media_duration
@@ -331,6 +339,7 @@ def build_export_plan(
     track: str | None = None,
     label_track: str | None = None,
     invert: bool = False,
+    preserve_gaps: bool = True,
 ) -> ExportPlan:
     """Build a validated stream-copy cut plan from a parsed Audacity project or labels file."""
     warnings: list[str] = []
@@ -371,5 +380,5 @@ def build_export_plan(
                 raise PlanningError("Project contains neither audible clips nor labels.")
 
     if resolved_mode == "clips":
-        return _plan_from_clips(project, media_duration, track, invert, warnings)
+        return _plan_from_clips(project, media_duration, track, invert, preserve_gaps, warnings)
     return _plan_from_labels(project, media_duration, label_track, invert, warnings)

@@ -90,6 +90,7 @@ struct Segment {
     double start = 0.0;
     double end = 0.0;
     std::string label;
+    bool isSilence = false;
 
     double duration() const {
         return end > start ? (end - start) : 0.0;
@@ -120,6 +121,10 @@ struct MediaProbe {
     bool hasRealVideo = false;
     bool hasAttachedPic = false;
     std::string audioCodec;
+    int sampleRate = 0;
+    int channels = 0;
+    int64_t bitRate = 0;
+    std::string sampleFmt;
     std::string error;
 
     bool ok() const { return error.empty() && hasAudio; }
@@ -150,11 +155,18 @@ ExportPlan buildExportPlan(
     const ProjectSnapshot& snapshot,
     std::optional<double> mediaDuration,
     ExportMode mode = ExportMode::Auto,
-    bool invert = false);
+    bool invert = false,
+    bool preserveGaps = true);
 
 std::string sanitizeFilename(const std::string& name, size_t maxLength = 80);
 
 std::string formatTime(double seconds);
+
+std::string generateSilenceFile(
+    const MediaProbe& probe,
+    double durationSec,
+    const std::string& outputPath,
+    const std::string& ffmpegBin = "ffmpeg");
 
 std::string exportConcat(
     const MediaProbe& probe,

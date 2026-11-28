@@ -255,7 +255,8 @@ class ModScriptPipeTests(unittest.TestCase):
             self.assertEqual(dirs, [])
 
             # Run full CLI in --live mode with NO project and NO media arguments!
-            out_mp3 = root / "live_clean.mp3"
+            # Default preserves the [2s..4s] timeline gap as silence (~6.0s total).
+            out_mp3 = root / "live_with_gap.mp3"
             with mock.patch(
                 "mod_export_no_reencode.cli.load_live_project",
                 return_value=(project, recent, dirs),
@@ -266,7 +267,19 @@ class ModScriptPipeTests(unittest.TestCase):
             info = probe_media(out_mp3)
             self.assertEqual(info.audio_streams[0].codec_name, "mp3")
             assert info.duration is not None
-            self.assertAlmostEqual(info.duration, 4.0, delta=0.15)
+            self.assertAlmostEqual(info.duration, 6.0, delta=0.15)
+
+            # Passing --collapse-gaps joins [0..2] and [4..6] back-to-back (~4.0s total).
+            out_collapsed = root / "live_collapsed.mp3"
+            with mock.patch(
+                "mod_export_no_reencode.cli.load_live_project",
+                return_value=(project, recent, dirs),
+            ):
+                rc2 = main(["--live", "--collapse-gaps", "-o", str(out_collapsed), "--strict"])
+            self.assertEqual(rc2, 0)
+            info2 = probe_media(out_collapsed)
+            assert info2.duration is not None
+            self.assertAlmostEqual(info2.duration, 4.0, delta=0.15)
 
 
 if __name__ == "__main__":

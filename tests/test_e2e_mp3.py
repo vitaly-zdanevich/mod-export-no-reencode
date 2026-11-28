@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+import sqlite3
 import struct
 import subprocess
 import tempfile
@@ -19,8 +20,9 @@ import unittest
 from pathlib import Path
 from typing import ClassVar
 
+from mod_export_no_reencode.aup import BinXmlNode, encode_binary_xml
 from mod_export_no_reencode.cli import main
-from mod_export_no_reencode.ffmpeg import probe_media
+from mod_export_no_reencode.ffmpeg import generate_silent_mp3_bytes, probe_media
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 AUDIO_MP3 = FIXTURES_DIR / "audio.mp3"
@@ -198,6 +200,119 @@ class RealMp3E2ETests(unittest.TestCase):
                 dom, mags = _dominant_tone_hz(path, 0.5, 1.0)
                 self.assertEqual(dom, expected_freq)
                 self.assertGreater(mags[expected_freq], 5000.0)
+
+    def test_real_mp3_timeline_gap_preserved_as_silence_without_reencoding_clips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build an .aup3 where Clip 1 is [0..2] and Clip 2 stays at timeline [4..6] (2.0s gap)
+            rate = 44100.0
+            total_samples = 264600
+            clip1 = BinXmlNode(
+                "waveclip",
+                {"offset": 0.0, "trimLeft": 0.0, "trimRight": 4.0, "name": "Part 1"},
+                children=[BinXmlNode("sequence", {"numsamples": total_samples})],
+            )
+            clip2 = BinXmlNode(
+                "waveclip",
+                {"offset": 0.0, "trimLeft": 4.0, "trimRight": 0.0, "name": "Part 2"},
+                children=[BinXmlNode("sequence", {"numsamples": total_samples})],
+            )
+            proj_node = BinXmlNode(
+                "project",
+                {"rate": rate, "audacityversion": "3.7.7"},
+                children=[
+                    BinXmlNode(
+                        "wavetrack",
+                        {"name": "audio", "rate": rate, "mute": 0, "solo": 0, "gain": 1.0},
+                        children=[clip1, clip2],
+                    )
+                ],
+            )
+            aup3 = root / "gap_edit.aup3"
+            d, doc = encode_binary_xml(proj_node)
+            con = sqlite3.connect(aup3)
+            try:
+                con.execute("CREATE TABLE project (id INTEGER PRIMARY KEY, dict BLOB, doc BLOB)")
+                con.execute("INSERT INTO project (id, dict, doc) VALUES (1, ?, ?)", (d, doc))
+                con.commit()
+            finally:
+                con.close()
+
+            out = root / "with_gap.mp3"
+            # --strict proves ZERO warnings are emitted for timeline gaps!
+            rc = main([str(aup3), str(AUDIO_MP3), "-o", str(out), "--strict"])
+            self.assertEqual(rc, 0)
+
+            info = probe_media(out)
+            self.assertEqual(info.audio_streams[0].codec_name, "mp3")
+            assert info.duration is not None
+            self.assertAlmostEqual(info.duration, 6.0, delta=0.15)
+
+            # Every packet in the output is either verbatim from audio.mp3 OR a silent MP3 frame
+            gap_sample = root / "ref_gap.mp3"
+            gap_sample.write_bytes(generate_silent_mp3_bytes(2.0, 44100, 1, 64000))
+            silent_hashes = set(_packet_hashes(gap_sample))
+            out_hashes = _packet_hashes(out)
+            orig_packets = [h for h in out_hashes if h in self.source_hashes]
+            gap_packets = [
+                h for h in out_hashes if h in silent_hashes and h not in self.source_hashes
+            ]
+            other_packets = [
+                h for h in out_hashes if h not in self.source_hashes and h not in silent_hashes
+            ]
+            self.assertGreater(len(orig_packets), 100)
+            self.assertGreater(len(gap_packets), 50)
+            self.assertEqual(other_packets, [], "Unexpected re-encoded packets in output")
+
+            # Acoustic check: [0.5..1.5] = 440 Hz, [2.5..3.5] = exact silence, [4.5..5.5] = 660 Hz
+            dom1, mags1 = _dominant_tone_hz(out, 0.5, 1.0)
+            dom2, mags2 = _dominant_tone_hz(out, 4.5, 1.0)
+            self.assertEqual(dom1, 440.0)
+            self.assertGreater(mags1[440.0], 5000.0)
+            self.assertEqual(dom2, 660.0)
+            self.assertGreater(mags2[660.0], 5000.0)
+
+            pcm_gap = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(out),
+                    "-ss",
+                    "2.5",
+                    "-t",
+                    "1.0",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-f",
+                    "s16le",
+                    "-",
+                ]
+            )
+            samples = struct.unpack(f"<{len(pcm_gap) // 2}h", pcm_gap)
+            self.assertEqual(max(abs(s) for s in samples), 0)
+
+    def test_synthesized_silent_mp3_valid_across_mpeg_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sr, ch, br in (
+                (44100, 1, 64000),
+                (48000, 2, 192000),
+                (22050, 2, 64000),
+                (11025, 1, 32000),
+            ):
+                with self.subTest(sr=sr, ch=ch):
+                    p = root / f"s_{sr}_{ch}.mp3"
+                    p.write_bytes(generate_silent_mp3_bytes(0.5, sr, ch, br))
+                    info = probe_media(p)
+                    self.assertEqual(info.audio_streams[0].codec_name, "mp3")
+                    self.assertEqual(info.audio_streams[0].sample_rate, sr)
+                    self.assertEqual(info.audio_streams[0].channels, ch)
+                    assert info.duration is not None
+                    self.assertAlmostEqual(info.duration, 0.5, delta=0.1)
 
 
 if __name__ == "__main__":

@@ -260,8 +260,9 @@ void runExportNoReencode(
         return;
     }
 
-    // 3. Build & validate export plan
-    auto plan = no_reencode::buildExportPlan(snap, probe.duration, mode, invert);
+    // 3. Build & validate export plan (preserve timeline gaps as silence in single-file audio export)
+    const bool preserveGaps = !split && !probe.hasRealVideo;
+    auto plan = no_reencode::buildExportPlan(snap, probe.duration, mode, invert, preserveGaps);
     if (!plan.ok()) {
         showInfo(kTitle, plan.error, BasicUI::Icon::Error);
         return;
@@ -328,12 +329,25 @@ void runExportNoReencode(
         return;
     }
 
+    size_t clipSegs = 0;
+    size_t silenceSegs = 0;
+    for (const auto& s : plan.segments) {
+        if (s.isSilence) {
+            ++silenceSegs;
+        } else {
+            ++clipSegs;
+        }
+    }
     std::ostringstream msg;
     msg << "Exported without re-encoding!\n\n"
         << "Source: " << mediaPath << " (" << detectedReason << ")\n"
         << "Output: " << outFile << "\n"
         << "Codec: " << probe.audioCodec << "\n"
-        << "Segments: " << plan.segments.size() << " (" << plan.sourceDescription << ")\n"
+        << "Segments: " << clipSegs << " copied";
+    if (silenceSegs > 0) {
+        msg << ", " << silenceSegs << " silence gap(s)";
+    }
+    msg << " (" << plan.sourceDescription << ")\n"
         << "Duration: ~" << no_reencode::formatTime(plan.totalDuration());
     showInfo(kTitle, msg.str(), BasicUI::Icon::Information);
 }

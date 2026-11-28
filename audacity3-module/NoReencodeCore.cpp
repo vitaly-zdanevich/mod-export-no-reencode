@@ -24,6 +24,7 @@ namespace no_reencode {
 namespace {
 
 constexpr double kMinSegmentSec = 1e-3;
+constexpr double kGapThresholdSec = 0.02;
 constexpr double kDurationMismatchToleranceSec = 0.25;
 constexpr double kDiscoveryDurationToleranceSec = 0.5;
 constexpr double kEndEpsilonSec = 1e-4;
@@ -208,7 +209,8 @@ std::vector<std::string> buildExtractArgs(
     const MediaProbe& probe,
     const Segment& seg,
     const std::string& outputPath,
-    const std::vector<std::pair<std::string, std::string>>& extraMetadata) {
+    const std::vector<std::pair<std::string, std::string>>& extraMetadata,
+    bool isIntermediate = false) {
     std::vector<std::string> args = {
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
     };
@@ -223,18 +225,105 @@ std::vector<std::string> buildExtractArgs(
     args.push_back("-i");
     args.push_back(probe.path);
     appendStreamMapArgs(probe, args);
-    args.push_back("-map_metadata");
-    args.push_back("0");
+    if (!isIntermediate) {
+        args.push_back("-map_metadata");
+        args.push_back("0");
+    }
     for (const auto& [k, v] : extraMetadata) {
         args.push_back("-metadata");
         args.push_back(k + "=" + v);
     }
     args.push_back("-c");
     args.push_back("copy");
+    if (isIntermediate && toLower(fs::path(outputPath).extension().string()) == ".mp3") {
+        args.push_back("-write_xing");
+        args.push_back("0");
+        args.push_back("-id3v2_version");
+        args.push_back("0");
+    }
     args.push_back("-avoid_negative_ts");
     args.push_back("make_zero");
     args.push_back(outputPath);
     return args;
+}
+
+bool writeSilentMp3File(
+    const fs::path& path,
+    double durationSec,
+    int sampleRate,
+    int channels,
+    int64_t bitRate) {
+    int sr = sampleRate;
+    int ver = 3;
+    int srIdx = 0;
+    int spf = 1152;
+    switch (sr) {
+        case 44100: ver = 3; srIdx = 0; spf = 1152; break;
+        case 48000: ver = 3; srIdx = 1; spf = 1152; break;
+        case 32000: ver = 3; srIdx = 2; spf = 1152; break;
+        case 22050: ver = 2; srIdx = 0; spf = 576; break;
+        case 24000: ver = 2; srIdx = 1; spf = 576; break;
+        case 16000: ver = 2; srIdx = 2; spf = 576; break;
+        case 11025: ver = 0; srIdx = 0; spf = 576; break;
+        case 12000: ver = 0; srIdx = 1; spf = 576; break;
+        case 8000:  ver = 0; srIdx = 2; spf = 576; break;
+        default:    sr = 44100; ver = 3; srIdx = 0; spf = 1152; break;
+    }
+
+    static constexpr int kMpeg1Bitrates[15] = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    };
+    static constexpr int kMpeg2Bitrates[15] = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
+    };
+    const int* brTable = (ver == 3) ? kMpeg1Bitrates : kMpeg2Bitrates;
+    const int minIdx = (ver == 3) ? 1 : 2;
+    const int targetKbps =
+        bitRate > 0 ? static_cast<int>(bitRate / 1000) : ((ver == 3) ? 128 : 64);
+
+    int brIdx = minIdx;
+    int bestDiff = std::abs(brTable[minIdx] - targetKbps);
+    for (int i = minIdx + 1; i < 15; ++i) {
+        const int diff = std::abs(brTable[i] - targetKbps);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            brIdx = i;
+        }
+    }
+
+    const int frameBytes = (spf / 8) * (brTable[brIdx] * 1000) / sr;
+    if (frameBytes < 4) {
+        return false;
+    }
+
+    std::vector<uint8_t> frame(static_cast<size_t>(frameBytes), 0);
+    frame[0] = 0xFF;
+    frame[1] = static_cast<uint8_t>(0xE0 | (ver << 3) | (1 << 1) | 1);
+    frame[2] = static_cast<uint8_t>((brIdx << 4) | (srIdx << 2));
+    frame[3] = (channels == 1) ? 0xC0 : 0x00;
+
+    const long long rounded =
+        std::llround((durationSec > 0.0 ? durationSec : 0.0) * static_cast<double>(sr) / spf);
+    const size_t nFrames = static_cast<size_t>(std::max<long long>(1, rounded));
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        return false;
+    }
+    for (size_t i = 0; i < nFrames; ++i) {
+        ofs.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+    }
+    return ofs.good();
+}
+
+std::string channelLayoutArg(int channels) {
+    if (channels == 1) {
+        return "mono";
+    }
+    if (channels <= 0 || channels == 2) {
+        return "stereo";
+    }
+    return std::to_string(channels) + "c";
 }
 
 } // namespace
@@ -388,9 +477,9 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,codec_name:stream_disposition=attached_pic",
+        "format=duration,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate,sample_fmt:stream_disposition=attached_pic",
         "-of",
-        "default=noprint_wrappers=1",
+        "default=noprint_wrappers=0",
         mediaPath,
     });
     if (res.exitCode != 0) {
@@ -398,18 +487,30 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
         return probe;
     }
 
-    // Parse key=value stream blocks from ffprobe default output
+    // Parse [STREAM] / [FORMAT] blocks from ffprobe default output
     std::istringstream iss(res.stdoutText);
     std::string line;
+    enum class Section { None, Stream, Format };
+    Section section = Section::None;
     std::string currentCodecType;
     std::string currentCodecName;
+    int currentSampleRate = 0;
+    int currentChannels = 0;
+    int64_t currentBitRate = 0;
+    std::string currentSampleFmt;
     bool currentAttachedPic = false;
+    int64_t formatBitRate = 0;
 
     auto flushStream = [&]() {
         if (currentCodecType == "audio") {
+            const bool isFirstAudio = !probe.hasAudio;
             probe.hasAudio = true;
-            if (probe.audioCodec.empty()) {
+            if (isFirstAudio) {
                 probe.audioCodec = currentCodecName;
+                probe.sampleRate = currentSampleRate;
+                probe.channels = currentChannels;
+                probe.bitRate = currentBitRate;
+                probe.sampleFmt = currentSampleFmt;
             }
         } else if (currentCodecType == "video") {
             if (currentAttachedPic) {
@@ -420,37 +521,83 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
         }
         currentCodecType.clear();
         currentCodecName.clear();
+        currentSampleRate = 0;
+        currentChannels = 0;
+        currentBitRate = 0;
+        currentSampleFmt.clear();
         currentAttachedPic = false;
     };
 
     while (std::getline(iss, line)) {
         line = trim(line);
+        if (line == "[STREAM]") {
+            section = Section::Stream;
+            continue;
+        }
+        if (line == "[/STREAM]") {
+            flushStream();
+            section = Section::None;
+            continue;
+        }
+        if (line == "[FORMAT]") {
+            section = Section::Format;
+            continue;
+        }
+        if (line == "[/FORMAT]") {
+            section = Section::None;
+            continue;
+        }
         const size_t eq = line.find('=');
         if (eq == std::string::npos) {
             continue;
         }
         const std::string key = line.substr(0, eq);
         const std::string val = line.substr(eq + 1);
-        if (key == "codec_name") {
-            if (!currentCodecType.empty() || !currentCodecName.empty()) {
-                flushStream();
+        if (section == Section::Stream) {
+            if (key == "codec_name") {
+                currentCodecName = val;
+            } else if (key == "codec_type") {
+                currentCodecType = val;
+            } else if (key == "sample_rate" && val != "N/A" && !val.empty()) {
+                try {
+                    currentSampleRate = std::stoi(val);
+                } catch (...) {
+                }
+            } else if (key == "channels" && val != "N/A" && !val.empty()) {
+                try {
+                    currentChannels = std::stoi(val);
+                } catch (...) {
+                }
+            } else if (key == "bit_rate" && val != "N/A" && !val.empty()) {
+                try {
+                    currentBitRate = std::stoll(val);
+                } catch (...) {
+                }
+            } else if (key == "sample_fmt" && val != "N/A") {
+                currentSampleFmt = val;
+            } else if (key == "DISPOSITION:attached_pic") {
+                currentAttachedPic = (val == "1");
             }
-            currentCodecName = val;
-        } else if (key == "codec_type") {
-            if (!currentCodecType.empty()) {
-                flushStream();
-            }
-            currentCodecType = val;
-        } else if (key == "DISPOSITION:attached_pic") {
-            currentAttachedPic = (val == "1");
-        } else if (key == "duration" && val != "N/A" && !val.empty()) {
-            try {
-                probe.duration = std::stod(val);
-            } catch (...) {
+        } else if (section == Section::Format) {
+            if (key == "duration" && val != "N/A" && !val.empty()) {
+                try {
+                    probe.duration = std::stod(val);
+                } catch (...) {
+                }
+            } else if (key == "bit_rate" && val != "N/A" && !val.empty()) {
+                try {
+                    formatBitRate = std::stoll(val);
+                } catch (...) {
+                }
             }
         }
     }
-    flushStream();
+    if (section == Section::Stream) {
+        flushStream();
+    }
+    if (probe.bitRate <= 0 && formatBitRate > 0) {
+        probe.bitRate = formatBitRate;
+    }
 
     if (!probe.hasAudio) {
         probe.error = "No audio streams found in " + mediaPath;
@@ -600,7 +747,8 @@ ExportPlan buildExportPlan(
     const ProjectSnapshot& snapshot,
     std::optional<double> mediaDuration,
     ExportMode mode,
-    bool invert) {
+    bool invert,
+    bool preserveGaps) {
     ExportPlan plan;
 
     const auto audibleWaves = audibleWaveTracks(snapshot);
@@ -674,6 +822,7 @@ ExportPlan buildExportPlan(
             return a.playEnd() < b.playEnd();
         });
 
+        std::optional<double> prevPlayEnd;
         for (size_t i = 0; i < sortedClips.size(); ++i) {
             const auto& clip = sortedClips[i];
             if (clip.centShift != 0 || std::abs(clip.stretchRatio - 1.0) > 1e-4) {
@@ -696,18 +845,6 @@ ExportPlan buildExportPlan(
                     plan.warnings.push_back(oss.str());
                 }
             }
-            if (i > 0) {
-                const double gap = clip.playStart() - sortedClips[i - 1].playEnd();
-                if (gap > 0.05) {
-                    std::ostringstream oss;
-                    oss << std::fixed << std::setprecision(2)
-                        << "Gap of " << gap << "s between clips on the timeline; "
-                           "FFmpeg concat will join them back-to-back without silence.";
-                    plan.warnings.push_back(oss.str());
-                } else if (gap < -0.05) {
-                    plan.warnings.push_back("Clips overlap on the timeline.");
-                }
-            }
 
             const double start = clip.sourceStart();
             double end = clip.sourceEnd();
@@ -715,7 +852,16 @@ ExportPlan buildExportPlan(
                 end = std::min(end, *mediaDuration);
             }
             if (end - start > kMinSegmentSec) {
-                plan.segments.push_back({start, end, clip.name});
+                if (prevPlayEnd.has_value()) {
+                    const double gap = clip.playStart() - *prevPlayEnd;
+                    if (gap > kGapThresholdSec && preserveGaps && !invert) {
+                        plan.segments.push_back({0.0, gap, "silence", true});
+                    } else if (gap < -0.05) {
+                        plan.warnings.push_back("Clips overlap on the timeline.");
+                    }
+                }
+                plan.segments.push_back({start, end, clip.name, false});
+                prevPlayEnd = clip.playEnd();
             }
         }
 
@@ -864,6 +1010,91 @@ std::string formatTime(double seconds) {
     return oss.str();
 }
 
+std::string generateSilenceFile(
+    const MediaProbe& probe,
+    double durationSec,
+    const std::string& outputPath,
+    const std::string& ffmpegBin) {
+    if (durationSec <= 0.0) {
+        return "Silence duration must be positive.";
+    }
+    const std::string codec = toLower(probe.audioCodec);
+    const fs::path outPath(outputPath);
+    const std::string outExt = toLower(outPath.extension().string());
+
+    if (codec == "mp3") {
+        const int sr = probe.sampleRate > 0 ? probe.sampleRate : 44100;
+        const int ch = probe.channels > 0 ? probe.channels : 2;
+        if (outExt == ".mp3") {
+            if (!writeSilentMp3File(outPath, durationSec, sr, ch, probe.bitRate)) {
+                return "Failed to write silent MP3 frames to " + outputPath;
+            }
+            return {};
+        }
+        const fs::path rawMp3 = outPath.string() + ".raw.mp3";
+        if (!writeSilentMp3File(rawMp3, durationSec, sr, ch, probe.bitRate)) {
+            return "Failed to write temporary silent MP3 frames.";
+        }
+        const auto res = runProcess({
+            ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
+            "-i", rawMp3.string(), "-c", "copy", outputPath,
+        });
+        std::error_code ec;
+        fs::remove(rawMp3, ec);
+        if (res.exitCode != 0) {
+            return "ffmpeg failed remuxing silent MP3 gap: " + trim(res.stderrText);
+        }
+        return {};
+    }
+
+    const int sr = probe.sampleRate > 0 ? probe.sampleRate : (codec == "opus" ? 48000 : 44100);
+    const std::string cl = channelLayoutArg(probe.channels);
+    const std::string srcExpr = "anullsrc=r=" + std::to_string(sr) + ":cl=" + cl;
+
+    std::vector<std::pair<std::string, bool>> encoders;
+    if (codec == "opus") {
+        encoders.emplace_back("libopus", false);
+        encoders.emplace_back("opus", true);
+    } else if (codec == "vorbis") {
+        encoders.emplace_back("libvorbis", false);
+        encoders.emplace_back("vorbis", true);
+    } else if (!codec.empty()) {
+        encoders.emplace_back(codec, false);
+    } else {
+        return "Cannot generate silence: unknown source audio codec.";
+    }
+
+    std::string lastErr;
+    for (const auto& [enc, needsStrict] : encoders) {
+        std::vector<std::string> args = {
+            ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
+            "-f", "lavfi", "-i", srcExpr,
+            "-t", formatSecondsFixed(durationSec),
+            "-c:a", enc,
+        };
+        if (needsStrict) {
+            args.push_back("-strict");
+            args.push_back("-2");
+        }
+        if (probe.bitRate > 0 && (codec == "aac" || codec == "opus" || codec == "ac3" || codec == "eac3" || codec == "mp2")) {
+            args.push_back("-b:a");
+            args.push_back(std::to_string(probe.bitRate));
+        }
+        if (!probe.sampleFmt.empty() && codec == "flac") {
+            args.push_back("-sample_fmt");
+            args.push_back(probe.sampleFmt);
+        }
+        args.push_back(outputPath);
+
+        const auto res = runProcess(args);
+        if (res.exitCode == 0) {
+            return {};
+        }
+        lastErr = trim(res.stderrText);
+    }
+    return "ffmpeg silence generation failed for codec '" + codec + "': " + lastErr;
+}
+
 std::string exportConcat(
     const MediaProbe& probe,
     const std::vector<Segment>& segments,
@@ -891,7 +1122,10 @@ std::string exportConcat(
                                             : std::vector<std::pair<std::string, std::string>>{};
 
     if (segments.size() == 1) {
-        const auto args = buildExtractArgs(ffmpegBin, probe, segments[0], outputPath, extraMeta);
+        if (segments[0].isSilence) {
+            return generateSilenceFile(probe, segments[0].duration(), outputPath, ffmpegBin);
+        }
+        const auto args = buildExtractArgs(ffmpegBin, probe, segments[0], outputPath, extraMeta, false);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return "ffmpeg failed: " + trim(res.stderrText);
@@ -899,7 +1133,7 @@ std::string exportConcat(
         return {};
     }
 
-    // Create temporary directory for intermediate stream-copied segments
+    // Create temporary directory for intermediate stream-copied segments (and silence gaps)
     std::string tmpl = (fs::temp_directory_path(ec) / "aup_no_reencode_mod_XXXXXX").string();
     std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
     tmplBuf.push_back('\0');
@@ -924,12 +1158,22 @@ std::string exportConcat(
     std::vector<fs::path> segPaths;
     for (size_t i = 0; i < segments.size(); ++i) {
         std::ostringstream name;
-        name << "seg_" << std::setfill('0') << std::setw(4) << (i + 1) << ext;
+        name << (segments[i].isSilence ? "gap_" : "seg_")
+             << std::setfill('0') << std::setw(4) << (i + 1) << ext;
         const fs::path segFile = tmpDir / name.str();
-        const auto args = buildExtractArgs(ffmpegBin, probe, segments[i], segFile.string(), {});
-        const auto res = runProcess(args);
-        if (res.exitCode != 0) {
-            return "ffmpeg segment extract failed: " + trim(res.stderrText);
+        if (segments[i].isSilence) {
+            const std::string err =
+                generateSilenceFile(probe, segments[i].duration(), segFile.string(), ffmpegBin);
+            if (!err.empty()) {
+                return err;
+            }
+        } else {
+            const auto args =
+                buildExtractArgs(ffmpegBin, probe, segments[i], segFile.string(), {}, true);
+            const auto res = runProcess(args);
+            if (res.exitCode != 0) {
+                return "ffmpeg segment extract failed: " + trim(res.stderrText);
+            }
         }
         segPaths.push_back(segFile);
     }
@@ -972,7 +1216,13 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     bool applyProjectTags,
     const std::string& ffmpegBin) {
     std::vector<std::string> written;
-    if (segments.empty()) {
+    std::vector<Segment> audioSegments;
+    for (const auto& seg : segments) {
+        if (!seg.isSilence) {
+            audioSegments.push_back(seg);
+        }
+    }
+    if (audioSegments.empty()) {
         return {written, "No segments to export."};
     }
 
@@ -983,13 +1233,13 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const fs::path srcPath(probe.path);
     const std::string ext = srcPath.extension().string();
     const std::string srcStem = srcPath.stem().string();
-    const size_t width = std::max<size_t>(2, std::to_string(segments.size()).size());
+    const size_t width = std::max<size_t>(2, std::to_string(audioSegments.size()).size());
     const auto baseMeta = applyProjectTags ? mapProjectTags(projectTags)
                                            : std::vector<std::pair<std::string, std::string>>{};
 
     std::set<std::string> usedLower;
-    for (size_t i = 0; i < segments.size(); ++i) {
-        const auto& seg = segments[i];
+    for (size_t i = 0; i < audioSegments.size(); ++i) {
+        const auto& seg = audioSegments[i];
         const std::string safe = sanitizeFilename(seg.label);
         std::ostringstream base;
         if (!safe.empty()) {
@@ -1008,9 +1258,9 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
         if (!seg.label.empty()) {
             segMeta.emplace_back("title", seg.label);
         }
-        segMeta.emplace_back("track", std::to_string(i + 1) + "/" + std::to_string(segments.size()));
+        segMeta.emplace_back("track", std::to_string(i + 1) + "/" + std::to_string(audioSegments.size()));
 
-        const auto args = buildExtractArgs(ffmpegBin, probe, seg, outFile.string(), segMeta);
+        const auto args = buildExtractArgs(ffmpegBin, probe, seg, outFile.string(), segMeta, false);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return {written, "ffmpeg split failed on " + outFile.string() + ": " + trim(res.stderrText)};

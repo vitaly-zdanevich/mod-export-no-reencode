@@ -174,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export each segment as a separate file instead of concatenating into one file.",
     )
     parser.add_argument(
+        "--collapse-gaps",
+        action="store_true",
+        help="Join clips back-to-back instead of preserving timeline gaps as silence.",
+    )
+    parser.add_argument(
         "--autosave",
         action="store_true",
         help="Read the .aup3/.aup4 autosave table (for unsaved changes in an open project).",
@@ -310,6 +315,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    stream_selection = "auto"
+    if args.audio_only:
+        stream_selection = "audio"
+    elif args.all_streams:
+        stream_selection = "all"
+
+    preserve_gaps = (
+        not args.split
+        and not args.collapse_gaps
+        and not (bool(media_info.video_streams) and stream_selection != "audio")
+    )
+
     try:
         plan = build_export_plan(
             project,
@@ -318,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
             track=args.track,
             label_track=args.label_track,
             invert=args.invert,
+            preserve_gaps=preserve_gaps,
         )
     except PlanningError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -348,11 +366,14 @@ def main(argv: list[str] | None = None) -> int:
         f"total ~{_fmt_time(plan.total_duration)}"
     )
     for idx, seg in enumerate(plan.segments, start=1):
-        label_part = f" {seg.label!r}" if seg.label else ""
-        print(
-            f"  {idx:02d}. [{_fmt_time(seg.start)} .. {_fmt_time(seg.end)}] "
-            f"({_fmt_time(seg.duration)}){label_part}"
-        )
+        if seg.is_silence:
+            print(f"  {idx:02d}. [silence] ({_fmt_time(seg.duration)})")
+        else:
+            label_part = f" {seg.label!r}" if seg.label else ""
+            print(
+                f"  {idx:02d}. [{_fmt_time(seg.start)} .. {_fmt_time(seg.end)}] "
+                f"({_fmt_time(seg.duration)}){label_part}"
+            )
 
     if project.source_kind == "live_pipe" and plan.mode == "clips":
         print(
@@ -362,12 +383,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.inspect:
         return 0
-
-    stream_selection = "auto"
-    if args.audio_only:
-        stream_selection = "audio"
-    elif args.all_streams:
-        stream_selection = "all"
 
     extra_metadata = map_project_tags(project.tags) if args.apply_project_tags else []
 

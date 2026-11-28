@@ -233,13 +233,25 @@ class ProjectAndPlannerTests(unittest.TestCase):
             self.assertEqual(info.wave_tracks[0].channels, 2)
 
             plan = build_export_plan(info, media_duration=10.0, mode="clips")
-            self.assertEqual(len(plan.segments), 2)
-            # Clip B plays at offset+trimLeft = -5+6 = 1.0s; source=[6.0, 9.0]
+            self.assertEqual(plan.warnings, [])
+            # Clip B plays at [1.0..4.0], Clip A plays at [6.0..9.0] -> 2.0s silence gap between them
+            self.assertEqual(len(plan.segments), 3)
+            self.assertFalse(plan.segments[0].is_silence)
             self.assertAlmostEqual(plan.segments[0].start, 6.0, places=3)
             self.assertAlmostEqual(plan.segments[0].end, 9.0, places=3)
-            # Clip A plays at offset+trimLeft = 5+1 = 6.0s; source=[1.0, 4.0]
-            self.assertAlmostEqual(plan.segments[1].start, 1.0, places=3)
-            self.assertAlmostEqual(plan.segments[1].end, 4.0, places=3)
+            self.assertTrue(plan.segments[1].is_silence)
+            self.assertAlmostEqual(plan.segments[1].duration, 2.0, places=3)
+            self.assertFalse(plan.segments[2].is_silence)
+            self.assertAlmostEqual(plan.segments[2].start, 1.0, places=3)
+            self.assertAlmostEqual(plan.segments[2].end, 4.0, places=3)
+
+            collapsed = build_export_plan(
+                info, media_duration=10.0, mode="clips", preserve_gaps=False
+            )
+            self.assertEqual(collapsed.warnings, [])
+            self.assertEqual(len(collapsed.segments), 2)
+            self.assertAlmostEqual(collapsed.segments[0].start, 6.0, places=3)
+            self.assertAlmostEqual(collapsed.segments[1].start, 1.0, places=3)
 
     def test_autosave_selection_and_warnings(self) -> None:
         rate = 44100.0
@@ -539,6 +551,90 @@ class EndToEndFFmpegTests(unittest.TestCase):
                 self.assertEqual(info.audio_streams[0].codec_name, "aac")
                 assert info.duration is not None
                 self.assertAlmostEqual(info.duration, 3.0, delta=0.15)
+
+    def test_e2e_gap_silence_aac_and_opus(self) -> None:
+        for ext, codec, enc_args, rate in (
+            ("m4a", "aac", ["-c:a", "aac", "-b:a", "128k"], 44100.0),
+            ("opus", "opus", ["-c:a", "libopus", "-b:a", "64k"], 48000.0),
+        ):
+            with self.subTest(codec=codec), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / f"in.{ext}"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"sine=frequency=440:sample_rate={int(rate)}:duration=6",
+                        *enc_args,
+                        str(src),
+                    ],
+                    check=True,
+                )
+                src_info = probe_media(src)
+                assert src_info.duration is not None
+                total_samples = round(src_info.duration * rate)
+
+                # Clip 1 plays [0..2], Clip 2 plays [4..6] -> 2.0s timeline gap preserved as silence
+                clip1 = _make_clip_node(
+                    name="Part 1",
+                    offset=0.0,
+                    trim_left=0.0,
+                    trim_right=src_info.duration - 2.0,
+                    num_samples=total_samples,
+                )
+                clip2 = _make_clip_node(
+                    name="Part 2",
+                    offset=0.0,
+                    trim_left=4.0,
+                    trim_right=0.0,
+                    num_samples=total_samples,
+                )
+                proj_node = BinXmlNode(
+                    "project",
+                    {"rate": rate, "audacityversion": "3.7.7"},
+                    children=_make_wavetrack_nodes(
+                        name="Main", rate=rate, clips=[clip1, clip2], stereo=False
+                    ),
+                )
+                aup3 = root / "gap.aup3"
+                _write_aup3(aup3, proj_node)
+
+                out = root / f"out.{ext}"
+                rc = main([str(aup3), str(src), "-o", str(out), "--strict"])
+                self.assertEqual(rc, 0)
+                out_info = probe_media(out)
+                self.assertEqual(out_info.audio_streams[0].codec_name, codec)
+                assert out_info.duration is not None
+                self.assertAlmostEqual(out_info.duration, 6.0, delta=0.2)
+
+                # Decode middle of the gap [2.5..3.5] and confirm digital silence
+                pcm = subprocess.check_output(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(out),
+                        "-ss",
+                        "2.5",
+                        "-t",
+                        "1.0",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "44100",
+                        "-f",
+                        "s16le",
+                        "-",
+                    ]
+                )
+                samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+                self.assertEqual(max(abs(s) for s in samples), 0)
 
 
 if __name__ == "__main__":

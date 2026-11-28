@@ -40,6 +40,7 @@ class StreamInfo:
     bit_rate: int | None = None
     sample_rate: int | None = None
     channels: int | None = None
+    sample_fmt: str | None = None
     attached_pic: bool = False
 
 
@@ -49,6 +50,7 @@ class MediaInfo:
     duration: float | None
     format_name: str
     streams: list[StreamInfo] = field(default_factory=list)
+    bit_rate: int | None = None
 
     @property
     def audio_streams(self) -> list[StreamInfo]:
@@ -98,12 +100,15 @@ def probe_media(media_path: Path, *, ffprobe_bin: str = "ffprobe") -> MediaInfo:
     fmt = payload.get("format") or {}
     duration_raw = fmt.get("duration")
     duration = float(duration_raw) if duration_raw not in (None, "N/A", "") else None
+    fmt_br_raw = fmt.get("bit_rate")
+    fmt_bit_rate = int(fmt_br_raw) if fmt_br_raw not in (None, "N/A", "") else None
 
     streams: list[StreamInfo] = []
     for raw in payload.get("streams") or []:
         disp = raw.get("disposition") or {}
         br = raw.get("bit_rate")
         sr = raw.get("sample_rate")
+        sf = raw.get("sample_fmt")
         streams.append(
             StreamInfo(
                 index=int(raw.get("index", 0)),
@@ -112,6 +117,7 @@ def probe_media(media_path: Path, *, ffprobe_bin: str = "ffprobe") -> MediaInfo:
                 bit_rate=int(br) if br not in (None, "N/A", "") else None,
                 sample_rate=int(sr) if sr not in (None, "N/A", "") else None,
                 channels=int(raw["channels"]) if raw.get("channels") is not None else None,
+                sample_fmt=str(sf) if sf not in (None, "N/A", "") else None,
                 attached_pic=bool(disp.get("attached_pic", 0)),
             )
         )
@@ -121,6 +127,7 @@ def probe_media(media_path: Path, *, ffprobe_bin: str = "ffprobe") -> MediaInfo:
         duration=duration,
         format_name=str(fmt.get("format_name", "")),
         streams=streams,
+        bit_rate=fmt_bit_rate,
     )
 
 
@@ -174,6 +181,7 @@ def _build_extract_cmd(
     overwrite: bool,
     extra_metadata: list[tuple[str, str]] | None = None,
     preserve_metadata: bool = True,
+    is_intermediate: bool = False,
 ) -> list[str]:
     cmd: list[str] = [
         ffmpeg_exe,
@@ -189,12 +197,198 @@ def _build_extract_cmd(
 
     cmd.extend(["-i", str(media_info.path)])
     cmd.extend(_stream_map_args(media_info, stream_selection))
-    if preserve_metadata:
+    if preserve_metadata and not is_intermediate:
         cmd.extend(["-map_metadata", "0"])
     for key, value in extra_metadata or []:
         cmd.extend(["-metadata", f"{key}={value}"])
-    cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", str(output_path)])
+    cmd.extend(["-c", "copy"])
+    if is_intermediate and output_path.suffix.lower() == ".mp3":
+        cmd.extend(["-write_xing", "0", "-id3v2_version", "0"])
+    cmd.extend(["-avoid_negative_ts", "make_zero", str(output_path)])
     return cmd
+
+
+_MP3_SR_PARAMS: dict[int, tuple[int, int, int]] = {
+    44100: (3, 0, 1152),
+    48000: (3, 1, 1152),
+    32000: (3, 2, 1152),
+    22050: (2, 0, 576),
+    24000: (2, 1, 576),
+    16000: (2, 2, 576),
+    11025: (0, 0, 576),
+    12000: (0, 1, 576),
+    8000: (0, 2, 576),
+}
+_MPEG1_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+_MPEG2_BITRATES = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)
+
+
+def generate_silent_mp3_bytes(
+    duration_sec: float,
+    sample_rate: int = 44100,
+    channels: int = 2,
+    bit_rate: int | None = None,
+) -> bytes:
+    """Synthesize valid silent MPEG-1/2/2.5 Layer III frames without requiring libmp3lame."""
+    sr = sample_rate if sample_rate in _MP3_SR_PARAMS else 44100
+    ver, sr_idx, spf = _MP3_SR_PARAMS[sr]
+    br_table = _MPEG1_BITRATES if ver == 3 else _MPEG2_BITRATES
+    min_idx = 1 if ver == 3 else 2
+    target_kbps = (bit_rate // 1000) if (bit_rate and bit_rate > 0) else (128 if ver == 3 else 64)
+    br_idx = min(range(min_idx, len(br_table)), key=lambda i: abs(br_table[i] - target_kbps))
+    frame_bytes = (spf // 8) * (br_table[br_idx] * 1000) // sr
+
+    header = bytes(
+        [
+            0xFF,
+            0xE0 | (ver << 3) | (1 << 1) | 1,
+            (br_idx << 4) | (sr_idx << 2),
+            0xC0 if channels == 1 else 0x00,
+        ]
+    )
+    frame = header + bytes(frame_bytes - 4)
+    n_frames = max(1, round(max(0.0, duration_sec) * sr / spf))
+    return frame * n_frames
+
+
+def _channel_layout_arg(channels: int | None) -> str:
+    if channels == 1:
+        return "mono"
+    if channels is None or channels <= 0 or channels == 2:
+        return "stereo"
+    return f"{channels}c"
+
+
+def _build_silence_cmds(
+    ffmpeg_exe: str,
+    media_info: MediaInfo,
+    duration_sec: float,
+    output_path: Path,
+    *,
+    overwrite: bool,
+) -> list[list[str]]:
+    audio = media_info.audio_streams[0] if media_info.audio_streams else None
+    codec = audio.codec_name.lower() if audio else ""
+    sr = (audio.sample_rate if audio and audio.sample_rate else None) or (
+        48000 if codec == "opus" else 44100
+    )
+    ch = audio.channels if audio and audio.channels else 2
+    bit_rate = (audio.bit_rate if audio and audio.bit_rate else None) or media_info.bit_rate
+    sample_fmt = audio.sample_fmt if audio else None
+    src_expr = f"anullsrc=r={sr}:cl={_channel_layout_arg(ch)}"
+
+    candidates: list[tuple[str, bool]]
+    if codec == "opus":
+        candidates = [("libopus", False), ("opus", True)]
+    elif codec == "vorbis":
+        candidates = [("libvorbis", False), ("vorbis", True)]
+    elif codec:
+        candidates = [(codec, False)]
+    else:
+        raise FFmpegError("Cannot generate silence: unknown source audio codec.")
+
+    cmds: list[list[str]] = []
+    for enc, needs_strict in candidates:
+        cmd: list[str] = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y" if overwrite else "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            src_expr,
+            "-t",
+            _format_ts(duration_sec),
+            "-c:a",
+            enc,
+        ]
+        if needs_strict:
+            cmd.extend(["-strict", "-2"])
+        if bit_rate and bit_rate > 0 and codec in ("aac", "opus", "ac3", "eac3", "mp2"):
+            cmd.extend(["-b:a", str(bit_rate)])
+        if sample_fmt and codec == "flac":
+            cmd.extend(["-sample_fmt", sample_fmt])
+        cmd.append(str(output_path))
+        cmds.append(cmd)
+    return cmds
+
+
+def generate_silence_file(
+    media_info: MediaInfo,
+    duration_sec: float,
+    output_path: Path,
+    *,
+    overwrite: bool = True,
+    dry_run: bool = False,
+    verbose: bool = False,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[str]:
+    """Generate a silent audio chunk matching media_info's codec, sample rate, and channels."""
+    audio = media_info.audio_streams[0] if media_info.audio_streams else None
+    codec = audio.codec_name.lower() if audio else ""
+    ffmpeg_exe = ffmpeg_bin if dry_run else _ensure_tool(ffmpeg_bin)
+
+    if codec == "mp3":
+        sr = audio.sample_rate if audio and audio.sample_rate else 44100
+        ch = audio.channels if audio and audio.channels else 2
+        br = (audio.bit_rate if audio and audio.bit_rate else None) or media_info.bit_rate
+        if output_path.suffix.lower() == ".mp3":
+            pseudo_cmd = [
+                "# synthesize silent MP3 frames",
+                f"duration={_format_ts(duration_sec)}s",
+                f"rate={sr}",
+                f"channels={ch}",
+                str(output_path),
+            ]
+            if dry_run or verbose:
+                print(
+                    f"  [synthesize silent MP3: {_format_ts(duration_sec)}s, {sr}Hz, {ch}ch -> {output_path}]"
+                )
+            if not dry_run:
+                output_path.write_bytes(generate_silent_mp3_bytes(duration_sec, sr, ch, br))
+            return pseudo_cmd
+
+        raw_mp3 = output_path.with_name(output_path.name + ".raw.mp3")
+        remux_cmd = [
+            ffmpeg_exe,
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y" if overwrite else "-n",
+            "-i",
+            str(raw_mp3),
+            "-c",
+            "copy",
+            str(output_path),
+        ]
+        if dry_run:
+            _run_cmd(remux_cmd, dry_run=True, verbose=verbose)
+            return remux_cmd
+        raw_mp3.write_bytes(generate_silent_mp3_bytes(duration_sec, sr, ch, br))
+        try:
+            _run_cmd(remux_cmd, dry_run=False, verbose=verbose)
+        finally:
+            raw_mp3.unlink(missing_ok=True)
+        return remux_cmd
+
+    candidate_cmds = _build_silence_cmds(
+        ffmpeg_exe, media_info, duration_sec, output_path, overwrite=overwrite
+    )
+    if dry_run:
+        _run_cmd(candidate_cmds[0], dry_run=True, verbose=verbose)
+        return candidate_cmds[0]
+
+    last_err: FFmpegError | None = None
+    for cmd in candidate_cmds:
+        try:
+            _run_cmd(cmd, dry_run=False, verbose=verbose)
+            return cmd
+        except FFmpegError as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
 def _run_cmd(cmd: list[str], *, dry_run: bool, verbose: bool) -> None:
@@ -241,6 +435,18 @@ def export_concat(
 
     # Single segment: direct stream copy with no temporary files.
     if len(segments) == 1:
+        if segments[0].is_silence:
+            cmd = generate_silence_file(
+                media_info,
+                segments[0].duration,
+                output_path,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                verbose=verbose,
+                ffmpeg_bin=ffmpeg_exe,
+            )
+            commands.append(cmd)
+            return commands
         cmd = _build_extract_cmd(
             ffmpeg_exe,
             media_info,
@@ -254,25 +460,39 @@ def export_concat(
         _run_cmd(cmd, dry_run=dry_run, verbose=verbose)
         return commands
 
-    # Multiple segments: extract each segment with stream copy, then concatenate with -f concat -c copy.
+    # Multiple segments: extract each clip with -c copy (and generate silence gaps), then concat.
     ext = output_path.suffix or media_info.path.suffix
     if dry_run:
         tmp_dir = Path("<temp_dir>")
         seg_paths: list[Path] = []
         for idx, seg in enumerate(segments, start=1):
-            seg_path = tmp_dir / f"seg_{idx:04d}{ext}"
+            prefix = "gap" if seg.is_silence else "seg"
+            seg_path = tmp_dir / f"{prefix}_{idx:04d}{ext}"
             seg_paths.append(seg_path)
-            cmd = _build_extract_cmd(
-                ffmpeg_exe,
-                media_info,
-                seg,
-                seg_path,
-                stream_selection=stream_selection,
-                overwrite=True,
-                preserve_metadata=True,
-            )
-            commands.append(cmd)
-            _run_cmd(cmd, dry_run=True, verbose=verbose)
+            if seg.is_silence:
+                cmd = generate_silence_file(
+                    media_info,
+                    seg.duration,
+                    seg_path,
+                    overwrite=True,
+                    dry_run=True,
+                    verbose=verbose,
+                    ffmpeg_bin=ffmpeg_exe,
+                )
+                commands.append(cmd)
+            else:
+                cmd = _build_extract_cmd(
+                    ffmpeg_exe,
+                    media_info,
+                    seg,
+                    seg_path,
+                    stream_selection=stream_selection,
+                    overwrite=True,
+                    preserve_metadata=False,
+                    is_intermediate=True,
+                )
+                commands.append(cmd)
+                _run_cmd(cmd, dry_run=True, verbose=verbose)
 
         concat_cmd = [
             ffmpeg_exe,
@@ -304,19 +524,33 @@ def export_concat(
         tmp_dir = Path(tmp_str)
         seg_paths = []
         for idx, seg in enumerate(segments, start=1):
-            seg_path = tmp_dir / f"seg_{idx:04d}{ext}"
+            prefix = "gap" if seg.is_silence else "seg"
+            seg_path = tmp_dir / f"{prefix}_{idx:04d}{ext}"
             seg_paths.append(seg_path)
-            cmd = _build_extract_cmd(
-                ffmpeg_exe,
-                media_info,
-                seg,
-                seg_path,
-                stream_selection=stream_selection,
-                overwrite=True,
-                preserve_metadata=True,
-            )
-            commands.append(cmd)
-            _run_cmd(cmd, dry_run=False, verbose=verbose)
+            if seg.is_silence:
+                cmd = generate_silence_file(
+                    media_info,
+                    seg.duration,
+                    seg_path,
+                    overwrite=True,
+                    dry_run=False,
+                    verbose=verbose,
+                    ffmpeg_bin=ffmpeg_exe,
+                )
+                commands.append(cmd)
+            else:
+                cmd = _build_extract_cmd(
+                    ffmpeg_exe,
+                    media_info,
+                    seg,
+                    seg_path,
+                    stream_selection=stream_selection,
+                    overwrite=True,
+                    preserve_metadata=False,
+                    is_intermediate=True,
+                )
+                commands.append(cmd)
+                _run_cmd(cmd, dry_run=False, verbose=verbose)
 
         concat_list = tmp_dir / "concat.txt"
         concat_list.write_text(
@@ -365,7 +599,8 @@ def export_split(
     ffmpeg_bin: str = "ffmpeg",
 ) -> tuple[list[Path], list[list[str]]]:
     """Export each segment without re-encoding as a separate file inside output_dir."""
-    if not segments:
+    audio_segments = [s for s in segments if not s.is_silence]
+    if not audio_segments:
         raise ValueError("segments must not be empty")
 
     ffmpeg_exe = ffmpeg_bin if dry_run else _ensure_tool(ffmpeg_bin)
@@ -373,12 +608,12 @@ def export_split(
         output_dir.mkdir(parents=True, exist_ok=True)
 
     ext = media_info.path.suffix
-    width = max(2, len(str(len(segments))))
+    width = max(2, len(str(len(audio_segments))))
     used_names: set[str] = set()
     outputs: list[Path] = []
     commands: list[list[str]] = []
 
-    for idx, seg in enumerate(segments, start=1):
+    for idx, seg in enumerate(audio_segments, start=1):
         safe = sanitize_filename(seg.label)
         base = f"{idx:0{width}d}_{safe}" if safe else f"{media_info.path.stem}_{idx:0{width}d}"
         candidate = f"{base}{ext}"
@@ -399,7 +634,7 @@ def export_split(
         seg_meta = list(extra_metadata or [])
         if seg.label:
             seg_meta.append(("title", seg.label))
-        seg_meta.append(("track", f"{idx}/{len(segments)}"))
+        seg_meta.append(("track", f"{idx}/{len(audio_segments)}"))
 
         cmd = _build_extract_cmd(
             ffmpeg_exe,

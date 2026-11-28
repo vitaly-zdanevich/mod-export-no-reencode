@@ -40,8 +40,11 @@ mod-export-no-reencode --live
 ### Common examples
 
 ```sh
-# Live Audacity 3: remove sections using Split Delete (Ctrl+Alt+K) without moving clips, then run:
+# Live Audacity 3: silence sections with Split Delete (Ctrl+Alt+K) — gaps preserved as silence
 ./mod-export-no-reencode --live
+
+# Live Audacity 3: remove sections with Split Delete and join clips back-to-back without silence
+./mod-export-no-reencode --live --collapse-gaps
 
 # Live Audacity 3: mark sections to remove with region labels (Ctrl+B), then cut them out
 ./mod-export-no-reencode --live --mode labels --invert
@@ -108,6 +111,7 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 | `--label-track <idx\|name>` | Select a specific label track in `labels` mode |
 | `--invert` | Treat clips/labels as regions to remove and keep everything else |
 | `--split` | Export each segment as its own file instead of concatenating |
+| `--collapse-gaps` | Join clips back-to-back instead of preserving timeline gaps as silence |
 | `--autosave` | Read the `.aup3`/`.aup4` `autosave` table instead of `project` |
 | `--apply-project-tags` | Overlay Audacity `<tags>` onto output metadata |
 | `--audio-only` / `--all-streams` | Control FFmpeg `-map` stream selection |
@@ -148,18 +152,18 @@ Then in Audacity 3: open **Edit > Preferences > Modules**, set **`mod-export-no-
 3. **Planning & validation (`mod_export_no_reencode/planner.py`):**
    - In **clips mode**, audible wave tracks are selected using Audacity's solo/mute rules. Clips are ordered by timeline playback position (`offset + trimLeft`), and each clip's source-file range is computed as `[trimLeft, numsamples / rate - trimRight]`.
    - In **labels mode**, region labels map directly to `[t, t1]` (or their complement when `--invert` is set), and point labels act as split boundaries.
-   - Non-copyable edits — active master/track realtime effects, track gain != 1.0 or pan != 0.0, pitch/speed stretching, non-unity clip envelopes, timeline gaps/overlaps, and sequence-vs-media duration mismatches from destructive cuts — produce explicit warnings (and fail under `--strict`).
+   - Non-copyable edits — active master/track realtime effects, track gain != 1.0 or pan != 0.0, pitch/speed stretching, non-unity clip envelopes, clip overlaps, and sequence-vs-media duration mismatches from destructive cuts — produce explicit warnings (and fail under `--strict`). Timeline gaps between clips are automatically filled with matching silent frames.
 4. **Stream-copy execution (`mod_export_no_reencode/ffmpeg.py`):**
    - Probes the source media with `ffprobe` for duration, codecs, and stream dispositions. When the only video stream is embedded album cover art (`attached_pic`), audio-only mapping (`-map 0:a`) is chosen by default so single-frame cover streams do not break FFmpeg's concat muxer (override with `--all-streams`).
    - **Single segment:** runs a single `ffmpeg -ss ... -to ... -i input -c copy -avoid_negative_ts make_zero output`.
-   - **Multiple segments (concat):** extracts each kept segment via stream copy into a temporary directory, writes an escaped `ffconcat` list, and runs `ffmpeg -f concat -safe 0 -i concat.txt -i input -map 0 -map_metadata 1 -c copy output` to preserve original metadata.
+   - **Multiple segments (concat):** extracts each kept clip via stream copy (`-c copy`) into a temporary directory, generates matching silent frames for any timeline gaps between clips (pure MPEG Layer III silent frames for MP3, `ffmpeg anullsrc` for AAC/Opus/WAV/etc. — original clips are never re-encoded), writes an escaped `ffconcat` list, and runs `ffmpeg -f concat -safe 0 -i concat.txt -i input -map 0 -map_metadata 1 -c copy output` to preserve original metadata.
    - **Split mode (`--split`):** writes one stream-copied file per segment named from its index and sanitized label/clip title, tagging `title` and `track`.
 
 ### Limitations
 
 - **No DSP:** Effects, volume/gain/pan, fades, envelopes, resampling, pitch/speed stretching, and multi-track mixing cannot be performed without re-encoding.
 - **Codec frame granularity:** Lossy codecs cut on packet boundaries (~20-26 ms for Opus/AAC/MP3), so output timestamps may shift slightly from sample-accurate Audacity positions.
-- **Timeline gaps:** Gaps between clips on the timeline are not padded with silence; kept segments are concatenated back-to-back.
+- **Timeline gap silence:** Gaps between clips are preserved as generated silence matching the source codec, sample rate, and channels (original clips stay `-c copy` untouched). Pass `--collapse-gaps` in the CLI — or drag clips together in Audacity — to join clips back-to-back without silence. Note that Ogg Vorbis streams may not concatenate reliably with generated silence due to encoder-specific codebook headers.
 
 ## Development & automatic LOC badges
 
