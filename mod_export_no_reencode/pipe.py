@@ -1,4 +1,4 @@
-"""Zero-dependency Audacity 3 mod-script-pipe client for live lossless export."""
+"""Zero-dependency Audacity 3 mod-script-pipe client for live export without re-encoding."""
 
 from __future__ import annotations
 

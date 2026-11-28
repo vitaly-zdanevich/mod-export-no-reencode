@@ -13,16 +13,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from audacity_lossless_export.aup import load_project
-from audacity_lossless_export.cli import main
-from audacity_lossless_export.discover import (
+from mod_export_no_reencode.aup import load_project
+from mod_export_no_reencode.cli import main
+from mod_export_no_reencode.discover import (
     MediaDiscoveryError,
     discover_media_file,
     parse_audacity_cfg,
     running_audacity_media_args,
 )
-from audacity_lossless_export.ffmpeg import probe_media
-from audacity_lossless_export.pipe import AudacityPipeClient, load_live_project
+from mod_export_no_reencode.ffmpeg import probe_media
+from mod_export_no_reencode.pipe import AudacityPipeClient, load_live_project
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 AUDIO_MP3 = FIXTURES_DIR / "audio.mp3"
@@ -257,7 +257,7 @@ class ModScriptPipeTests(unittest.TestCase):
             # Run full CLI in --live mode with NO project and NO media arguments!
             out_mp3 = root / "live_clean.mp3"
             with mock.patch(
-                "audacity_lossless_export.cli.load_live_project",
+                "mod_export_no_reencode.cli.load_live_project",
                 return_value=(project, recent, dirs),
             ):
                 rc = main(["--live", "-o", str(out_mp3), "--strict"])

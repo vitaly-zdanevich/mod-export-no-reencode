@@ -1,7 +1,7 @@
 """Real end-to-end regression tests on checked-in audio.mp3 + edit.aup / edit.aup3 / labels.txt.
 
 Verifies both:
-1. Exact lossless stream copy: every MP3 packet payload hash in the exported output exists
+1. Exact stream copy (no re-encoding): every MP3 packet payload hash in the exported output exists
    verbatim in the source audio.mp3 (proving FFmpeg copied frames without re-encoding).
 2. Acoustic correctness: the 880 Hz middle segment [2s..4s] is removed while the 440 Hz
    first segment [0s..2s] and 660 Hz final segment [4s..6s] remain intact.
@@ -19,8 +19,8 @@ import unittest
 from pathlib import Path
 from typing import ClassVar
 
-from audacity_lossless_export.cli import main
-from audacity_lossless_export.ffmpeg import probe_media
+from mod_export_no_reencode.cli import main
+from mod_export_no_reencode.ffmpeg import probe_media
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 AUDIO_MP3 = FIXTURES_DIR / "audio.mp3"
@@ -101,7 +101,7 @@ class RealMp3E2ETests(unittest.TestCase):
         cls.source_hashes = set(_packet_hashes(AUDIO_MP3))
         assert len(cls.source_hashes) > 100
 
-    def _assert_lossless_cut_mp3(self, out_mp3: Path) -> None:
+    def _assert_stream_copied_mp3(self, out_mp3: Path) -> None:
         self.assertTrue(out_mp3.is_file())
         info = probe_media(out_mp3)
         self.assertEqual(len(info.audio_streams), 1)
@@ -131,7 +131,7 @@ class RealMp3E2ETests(unittest.TestCase):
             out = Path(tmp) / "from_aup.mp3"
             rc = main([str(EDIT_AUP), str(AUDIO_MP3), "-o", str(out), "--strict"])
             self.assertEqual(rc, 0)
-            self._assert_lossless_cut_mp3(out)
+            self._assert_stream_copied_mp3(out)
 
     def test_real_mp3_with_aup3_clips_and_project_tags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,7 +149,7 @@ class RealMp3E2ETests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self._assert_lossless_cut_mp3(out)
+            self._assert_stream_copied_mp3(out)
 
             tags_raw = subprocess.check_output(
                 ["ffprobe", "-v", "error", "-show_entries", "format_tags", "-of", "json", str(out)],
@@ -175,7 +175,7 @@ class RealMp3E2ETests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            self._assert_lossless_cut_mp3(out)
+            self._assert_stream_copied_mp3(out)
 
     def test_real_mp3_split_from_labels_txt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,13 +12,13 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build (and optionally install) the native Audacity 3 module mod-lossless-export.so.
+Build (and optionally install) the native Audacity 3 module mod-export-no-reencode.so.
 
 Options:
   --audacity-src PATH    Path to Audacity git repo or 3.7.x source tree (default: ~/p/audacity)
   --version VER          Audacity version string, e.g. 3.7.7 (auto-detected if omitted)
   --lib-dir PATH         Directory containing installed Audacity lib-*.so (auto-detected)
-  --install              Install mod-lossless-export.so into user Audacity modules directory
+  --install              Install mod-export-no-reencode.so into user Audacity modules directory
   -h, --help             Show this help
 EOF
 }
@@ -95,7 +95,7 @@ cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" \
 cmake --build "${BUILD_DIR}" -j"$(nproc 2>/dev/null || echo 4)"
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
-MODULE_SO="${BUILD_DIR}/mod-lossless-export.so"
+MODULE_SO="${BUILD_DIR}/mod-export-no-reencode.so"
 echo "Built: ${MODULE_SO}"
 ldd -r "${MODULE_SO}" >/dev/null && echo "Symbol check (ldd -r): OK"
 
@@ -106,7 +106,7 @@ if [[ "$INSTALL" -eq 1 ]]; then
         MODULES_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/audacity/modules"
     fi
     mkdir -p "${MODULES_DIR}"
-    cp -f "${MODULE_SO}" "${MODULES_DIR}/mod-lossless-export.so"
-    echo "Installed to: ${MODULES_DIR}/mod-lossless-export.so"
-    echo "Next: open Audacity 3 -> Edit > Preferences > Modules -> set 'mod-lossless-export' to Enabled, then restart Audacity."
+    cp -f "${MODULE_SO}" "${MODULES_DIR}/mod-export-no-reencode.so"
+    echo "Installed to: ${MODULES_DIR}/mod-export-no-reencode.so"
+    echo "Next: open Audacity 3 -> Edit > Preferences > Modules -> set 'mod-export-no-reencode' to Enabled, then restart Audacity."
 fi

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-MARKER = "# audacity-lossless-export badge hook; managed by tools/install_git_hooks.py"
+MARKER = "# mod-export-no-reencode badge hook; managed by tools/install_git_hooks.py"
 LAUNCHER = f"""#!/bin/sh
 {MARKER}
 root=$(git rev-parse --show-toplevel) || exit 1
@@ -61,7 +61,7 @@ def main() -> int:
         root = Path(os.fsdecode(top).strip())
         install(root)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as err:
-        print(f"audacity-lossless-export hook setup: {err}", file=sys.stderr)
+        print(f"mod-export-no-reencode hook setup: {err}", file=sys.stderr)
         return 1
     return 0
 

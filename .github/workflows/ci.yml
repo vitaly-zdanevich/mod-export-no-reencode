@@ -69,7 +69,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake g++ ffmpeg
-      - name: Build and test C++ LosslessCore (including real MP3 E2E test)
+      - name: Build and test C++ NoReencodeCore (including real MP3 E2E test)
         run: |
           cmake -S audacity3-module -B audacity3-module/build -DCMAKE_BUILD_TYPE=Release
           cmake --build audacity3-module/build -j"$(nproc)"

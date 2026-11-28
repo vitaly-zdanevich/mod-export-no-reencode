@@ -41,7 +41,7 @@ class PreCommitBadgesTest(unittest.TestCase):
             "install_git_hooks.py",
         ):
             self.write(f"tools/{name}", (TOOLS_DIR / name).read_text(encoding="utf-8"))
-        self.write("audacity_lossless_export/mod.py", "def first() -> int:\n    return 1\n")
+        self.write("mod_export_no_reencode/mod.py", "def first() -> int:\n    return 1\n")
         self.write("tests/test_mod.py", "def test_it() -> None:\n    assert True\n")
         self.git("add", ".")
 
@@ -69,15 +69,15 @@ class PreCommitBadgesTest(unittest.TestCase):
 
     def test_partial_staging_counts_only_staged_lines_and_keeps_unstaged_edits(self) -> None:
         unstaged = "def first() -> int:\n    return 1\ndef unstaged() -> int:\n    return 2\n"
-        self.write("audacity_lossless_export/mod.py", unstaged)
+        self.write("mod_export_no_reencode/mod.py", unstaged)
         badges.refresh(self.root)
         self.assert_badge_counts(prod=2, test=2)
         self.assertEqual(
-            (self.root / "audacity_lossless_export/mod.py").read_text(encoding="utf-8"),
+            (self.root / "mod_export_no_reencode/mod.py").read_text(encoding="utf-8"),
             unstaged,
         )
         self.assertEqual(
-            self.git("show", ":audacity_lossless_export/mod.py"),
+            self.git("show", ":mod_export_no_reencode/mod.py"),
             b"def first() -> int:\n    return 1\n",
         )
         for badge_rel in badges.BADGES:
@@ -93,7 +93,7 @@ class PreCommitBadgesTest(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), b"")
 
         self.write(
-            "audacity_lossless_export/mod.py",
+            "mod_export_no_reencode/mod.py",
             "def first() -> int:\n    return 1\ndef second() -> int:\n    return 2\n",
         )
         self.write(
@@ -124,10 +124,10 @@ class PreCommitBadgesTest(unittest.TestCase):
         shutil.copyfile(self.root / ".git/index", alt)
         with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": str(alt)}):
             self.write(
-                "audacity_lossless_export/mod.py",
+                "mod_export_no_reencode/mod.py",
                 "def first() -> int:\n    return 1\ndef second() -> int:\n    return 2\n",
             )
-            self.git("add", "audacity_lossless_export/mod.py")
+            self.git("add", "mod_export_no_reencode/mod.py")
             badges.refresh(self.root)
             self.assert_badge_counts(prod=4, test=2)
         self.assertEqual((self.root / ".git/index").read_bytes(), original)

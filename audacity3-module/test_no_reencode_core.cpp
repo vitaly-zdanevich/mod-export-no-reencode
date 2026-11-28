@@ -1,4 +1,4 @@
-#include "LosslessCore.h"
+#include "NoReencodeCore.h"
 
 #include <cmath>
 #include <cstdlib>
@@ -23,7 +23,7 @@ int main() {
 
     // 1. UndoManager path extraction
     {
-        const auto paths = lossless::extractImportedPathsFromUndo({
+        const auto paths = no_reencode::extractImportedPathsFromUndo({
             "Split",
             "Imported '" + fixtureMp3.string() + "'",
             "Create Track",
@@ -34,15 +34,15 @@ int main() {
 
     // 2. Media discovery via UndoManager (zero prompts, even if track was renamed)
     {
-        lossless::ProjectSnapshot snap;
+        no_reencode::ProjectSnapshot snap;
         snap.undoDescriptions = {"Imported '" + fixtureMp3.string() + "'"};
-        lossless::TrackData td;
+        no_reencode::TrackData td;
         td.name = "Renamed Track";
         td.rate = 44100.0;
         td.clips.push_back({"Renamed Clip", 0.0, 0.0, 0.0, 264600, 44100.0});
         snap.waveTracks.push_back(td);
 
-        const auto found = lossless::discoverMediaFile(snap);
+        const auto found = no_reencode::discoverMediaFile(snap);
         CHECK(found.has_value());
         CHECK(fs::weakly_canonical(found->path) == fs::weakly_canonical(fixtureMp3));
         CHECK(found->reason.find("undo history") != std::string::npos);
@@ -50,15 +50,15 @@ int main() {
 
     // 3. Media discovery via RecentFiles + stem + duration
     {
-        lossless::ProjectSnapshot snap;
+        no_reencode::ProjectSnapshot snap;
         snap.recentFiles = {fixtureMp3.string()};
-        lossless::TrackData td;
+        no_reencode::TrackData td;
         td.name = "audio";
         td.rate = 44100.0;
         td.clips.push_back({"audio", 0.0, 0.0, 0.0, 264600, 44100.0});
         snap.waveTracks.push_back(td);
 
-        const auto found = lossless::discoverMediaFile(snap);
+        const auto found = no_reencode::discoverMediaFile(snap);
         CHECK(found.has_value());
         CHECK(fs::weakly_canonical(found->path) == fs::weakly_canonical(fixtureMp3));
         CHECK(found->reason.find("RecentFiles") != std::string::npos);
@@ -66,8 +66,8 @@ int main() {
 
     // 4. Non-destructive clip planning + destructive mismatch warning
     {
-        lossless::ProjectSnapshot snap;
-        lossless::TrackData td;
+        no_reencode::ProjectSnapshot snap;
+        no_reencode::TrackData td;
         td.name = "audio";
         td.rate = 44100.0;
         // Keep [0..2] and [4..6] via trimLeft/trimRight
@@ -75,7 +75,7 @@ int main() {
         td.clips.push_back({"Part 1", 0.0, 0.0, 4.0, 264600, 44100.0});
         snap.waveTracks.push_back(td);
 
-        const auto plan = lossless::buildExportPlan(snap, 6.0, lossless::ExportMode::Clips, false);
+        const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Clips, false);
         CHECK(plan.ok());
         CHECK(plan.warnings.empty());
         CHECK(plan.segments.size() == 2);
@@ -85,28 +85,28 @@ int main() {
         CHECK(std::abs(plan.segments[1].end - 6.0) < 1e-3);
     }
     {
-        lossless::ProjectSnapshot snap;
-        lossless::TrackData td;
+        no_reencode::ProjectSnapshot snap;
+        no_reencode::TrackData td;
         td.name = "audio";
         td.rate = 44100.0;
         // Destructive cut shortened sequence to 4.0s vs 6.0s source
         td.clips.push_back({"Cut", 0.0, 0.0, 0.0, 176400, 44100.0});
         snap.waveTracks.push_back(td);
 
-        const auto plan = lossless::buildExportPlan(snap, 6.0, lossless::ExportMode::Clips, false);
+        const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Clips, false);
         CHECK(plan.ok());
         CHECK(!plan.warnings.empty());
     }
 
     // 5. Labels + invert planning
     {
-        lossless::ProjectSnapshot snap;
-        lossless::LabelTrackData lt;
+        no_reencode::ProjectSnapshot snap;
+        no_reencode::LabelTrackData lt;
         lt.name = "Cuts";
         lt.labels.push_back({2.0, 4.0, "Middle"});
         snap.labelTracks.push_back(lt);
 
-        const auto plan = lossless::buildExportPlan(snap, 6.0, lossless::ExportMode::Labels, true);
+        const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Labels, true);
         CHECK(plan.ok());
         CHECK(plan.segments.size() == 2);
         CHECK(std::abs(plan.segments[0].start - 0.0) < 1e-3);
@@ -117,13 +117,13 @@ int main() {
 
     // 6. Real FFmpeg -c copy E2E test on checked-in audio.mp3 (concat + split)
     {
-        const auto probe = lossless::probeMedia(fixtureMp3.string());
+        const auto probe = no_reencode::probeMedia(fixtureMp3.string());
         CHECK(probe.ok());
         CHECK(probe.audioCodec == "mp3");
         CHECK(probe.duration.has_value());
         CHECK(std::abs(*probe.duration - 6.0) < 0.1);
 
-        std::string tmpl = (fs::temp_directory_path() / "lossless_cpp_test_XXXXXX").string();
+        std::string tmpl = (fs::temp_directory_path() / "no_reencode_cpp_test_XXXXXX").string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
         char* dirPtr = ::mkdtemp(buf.data());
@@ -131,25 +131,25 @@ int main() {
         const fs::path tmpDir(dirPtr);
 
         const fs::path outConcat = tmpDir / "out.mp3";
-        const std::vector<lossless::Segment> segs = {
+        const std::vector<no_reencode::Segment> segs = {
             {0.0, 2.0, "Part 1"},
             {4.0, 6.0, "Part 2"},
         };
-        const std::string err = lossless::exportConcat(
-            probe, segs, outConcat.string(), {{"TITLE", "C++ Lossless"}}, true);
+        const std::string err = no_reencode::exportConcat(
+            probe, segs, outConcat.string(), {{"TITLE", "C++ No Re-encode"}}, true);
         CHECK(err.empty());
-        const auto outProbe = lossless::probeMedia(outConcat.string());
+        const auto outProbe = no_reencode::probeMedia(outConcat.string());
         CHECK(outProbe.ok());
         CHECK(outProbe.audioCodec == "mp3");
         CHECK(outProbe.duration.has_value());
         CHECK(std::abs(*outProbe.duration - 4.0) < 0.15);
 
         const fs::path splitDir = tmpDir / "splits";
-        const auto [files, splitErr] = lossless::exportSplit(probe, segs, splitDir.string());
+        const auto [files, splitErr] = no_reencode::exportSplit(probe, segs, splitDir.string());
         CHECK(splitErr.empty());
         CHECK(files.size() == 2);
         for (const auto& f : files) {
-            const auto sp = lossless::probeMedia(f);
+            const auto sp = no_reencode::probeMedia(f);
             CHECK(sp.ok());
             CHECK(sp.audioCodec == "mp3");
             CHECK(sp.duration.has_value());
@@ -160,6 +160,6 @@ int main() {
         fs::remove_all(tmpDir, ec);
     }
 
-    std::cout << "All LosslessCore C++ unit + real MP3 E2E tests passed!\n";
+    std::cout << "All NoReencodeCore C++ unit + real MP3 E2E tests passed!\n";
     return 0;
 }

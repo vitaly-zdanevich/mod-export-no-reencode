@@ -1,4 +1,4 @@
-"""Command-line interface for audacity-lossless-export."""
+"""Command-line interface for mod-export-no-reencode."""
 
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ def _print_inspection(project: AudacityProjectInfo) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="audacity-lossless-export",
+        prog="mod-export-no-reencode",
         description=(
             "Export cuts/splits from an Audacity project (.aup3/.aup4/.aup), exported "
             "label file (.txt), or live Audacity 3 session (--live) using FFmpeg stream copy "
@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         help=(
-            "Output file path (default: <media_stem>_lossless<ext>), or output directory "
+            "Output file path (default: <media_stem>_no_reencode<ext>), or output directory "
             "when --split is used (default: <media_stem>_splits/)."
         ),
     )
@@ -392,7 +392,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n{action} {len(outputs)} file(s) in {out_dir}")
         else:
             out_file = args.output or (
-                media_info.path.parent / f"{media_info.path.stem}_lossless{media_info.path.suffix}"
+                media_info.path.parent
+                / f"{media_info.path.stem}_no_reencode{media_info.path.suffix}"
             )
             export_concat(
                 media_info,

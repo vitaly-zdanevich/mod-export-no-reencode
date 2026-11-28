@@ -1,8 +1,8 @@
 /**********************************************************************
 
-  Audacity 3 Native Module: mod-lossless-export
+  Audacity 3 Native Module: mod-export-no-reencode
 
-  Adds "File > Export Lossless (No Re-encoding)" menu entries that
+  Adds "File > Export Without Re-encoding" menu entries that
   inspect live in-memory WaveClips / LabelTracks, automatically detect
   the original imported media file (via UndoManager, RecentFiles, and
   GetInitialImportPath — zero prompts in the common case), and execute
@@ -10,7 +10,7 @@
 
 **********************************************************************/
 
-#include "LosslessCore.h"
+#include "NoReencodeCore.h"
 
 #include <cmath>
 #include <filesystem>
@@ -78,8 +78,8 @@ std::vector<std::string> collectActiveEffects(const RealtimeEffectList& list) {
     return active;
 }
 
-lossless::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
-    lossless::ProjectSnapshot snap;
+no_reencode::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
+    no_reencode::ProjectSnapshot snap;
     snap.projectName = toUtf8(project.GetProjectName());
     snap.initialImportPath = toUtf8(project.GetInitialImportPath());
     snap.masterActiveEffects = collectActiveEffects(RealtimeEffectList::Get(project));
@@ -137,7 +137,7 @@ lossless::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
     for (auto* track : tracks) {
         track->TypeSwitch(
             [&](WaveTrack& wt) {
-                lossless::TrackData td;
+                no_reencode::TrackData td;
                 td.index = waveIdx++;
                 td.name = toUtf8(wt.GetName());
                 td.rate = wt.GetRate();
@@ -152,7 +152,7 @@ lossless::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
                     if (!clip) {
                         continue;
                     }
-                    lossless::ClipData cd;
+                    no_reencode::ClipData cd;
                     cd.name = toUtf8(clip->GetName());
                     cd.offset = clip->GetSequenceStartTime();
                     cd.trimLeft = clip->GetTrimLeft();
@@ -175,7 +175,7 @@ lossless::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
                 snap.waveTracks.push_back(std::move(td));
             },
             [&](LabelTrack& lt) {
-                lossless::LabelTrackData ltd;
+                no_reencode::LabelTrackData ltd;
                 ltd.index = labelIdx++;
                 ltd.name = toUtf8(lt.GetName());
                 for (const auto& lbl : lt.GetLabels()) {
@@ -208,7 +208,7 @@ bool confirmWarnings(const std::string& title, const std::vector<std::string>& w
     for (const auto& w : warnings) {
         oss << "- " << w << "\n";
     }
-    oss << "\nContinue lossless export anyway?";
+    oss << "\nContinue export without re-encoding anyway?";
     const auto res = BasicUI::ShowMessageBox(
         verbatim(oss.str()),
         BasicUI::MessageBoxOptions{}
@@ -218,18 +218,18 @@ bool confirmWarnings(const std::string& title, const std::vector<std::string>& w
     return res == BasicUI::MessageBoxResult::Yes;
 }
 
-void runLosslessExport(
+void runExportNoReencode(
     AudacityProject& project,
-    lossless::ExportMode mode,
+    no_reencode::ExportMode mode,
     bool invert,
     bool split) {
-    const std::string kTitle = "Export Lossless (FFmpeg -c copy)";
+    const std::string kTitle = "Export Without Re-encoding (FFmpeg -c copy)";
     const auto snap = captureProjectSnapshot(project);
 
     // 1. Auto-detect original media file (zero prompt in the common case)
     std::string mediaPath;
     std::string detectedReason;
-    if (const auto found = lossless::discoverMediaFile(snap)) {
+    if (const auto found = no_reencode::discoverMediaFile(snap)) {
         mediaPath = found->path;
         detectedReason = found->reason;
     } else {
@@ -241,7 +241,7 @@ void runLosslessExport(
         }
         wxFileDialog openDlg(
             nullptr,
-            wxT("Select original compressed media file for lossless export"),
+            wxT("Select original compressed media file for export without re-encoding"),
             startDir,
             wxEmptyString,
             wxT("Media files|*.mp3;*.m4a;*.aac;*.opus;*.ogg;*.flac;*.wav;*.mp4;*.mkv;*.webm;*.mp2;*.wma;*.ac3;*.mka|All files|*.*"),
@@ -254,14 +254,14 @@ void runLosslessExport(
     }
 
     // 2. Probe source media via ffprobe
-    const auto probe = lossless::probeMedia(mediaPath);
+    const auto probe = no_reencode::probeMedia(mediaPath);
     if (!probe.ok()) {
         showInfo(kTitle, probe.error, BasicUI::Icon::Error);
         return;
     }
 
     // 3. Build & validate export plan
-    auto plan = lossless::buildExportPlan(snap, probe.duration, mode, invert);
+    auto plan = no_reencode::buildExportPlan(snap, probe.duration, mode, invert);
     if (!plan.ok()) {
         showInfo(kTitle, plan.error, BasicUI::Icon::Error);
         return;
@@ -282,10 +282,9 @@ void runLosslessExport(
 
     // 4. Ask for output destination and execute ffmpeg -c copy
     if (split) {
-        const fs::path defaultDir = srcPath.parent_path() / (stem + "_splits");
         wxDirDialog dirDlg(
             nullptr,
-            wxT("Select output folder for lossless split files"),
+            wxT("Select output folder for split files (no re-encoding)"),
             fromUtf8(parentDir),
             wxDD_DEFAULT_STYLE);
         if (dirDlg.ShowModal() != wxID_OK) {
@@ -293,13 +292,13 @@ void runLosslessExport(
         }
         const std::string outDir = toUtf8(dirDlg.GetPath());
         const auto [written, err] =
-            lossless::exportSplit(probe, plan.segments, outDir, snap.tags, true);
+            no_reencode::exportSplit(probe, plan.segments, outDir, snap.tags, true);
         if (!err.empty()) {
             showInfo(kTitle, err, BasicUI::Icon::Error);
             return;
         }
         std::ostringstream msg;
-        msg << "Exported " << written.size() << " lossless file(s) without re-encoding.\n\n"
+        msg << "Exported " << written.size() << " file(s) without re-encoding.\n\n"
             << "Source: " << mediaPath << " (" << detectedReason << ")\n"
             << "Codec: " << probe.audioCodec << "\n"
             << "Folder: " << outDir;
@@ -307,12 +306,12 @@ void runLosslessExport(
         return;
     }
 
-    const std::string defaultName = stem + "_lossless" + ext;
+    const std::string defaultName = stem + "_no_reencode" + ext;
     const std::string wildcard =
         ext.size() > 1 ? ("Same format (*" + ext + ")|*" + ext + "|All files|*.*") : "All files|*.*";
     wxFileDialog saveDlg(
         nullptr,
-        wxT("Export Lossless Audio (No Re-encoding)"),
+        wxT("Export Audio Without Re-encoding"),
         fromUtf8(parentDir),
         fromUtf8(defaultName),
         fromUtf8(wildcard),
@@ -323,54 +322,54 @@ void runLosslessExport(
     const std::string outFile = toUtf8(saveDlg.GetPath());
 
     const std::string err =
-        lossless::exportConcat(probe, plan.segments, outFile, snap.tags, true);
+        no_reencode::exportConcat(probe, plan.segments, outFile, snap.tags, true);
     if (!err.empty()) {
         showInfo(kTitle, err, BasicUI::Icon::Error);
         return;
     }
 
     std::ostringstream msg;
-    msg << "Exported losslessly without re-encoding!\n\n"
+    msg << "Exported without re-encoding!\n\n"
         << "Source: " << mediaPath << " (" << detectedReason << ")\n"
         << "Output: " << outFile << "\n"
         << "Codec: " << probe.audioCodec << "\n"
         << "Segments: " << plan.segments.size() << " (" << plan.sourceDescription << ")\n"
-        << "Duration: ~" << lossless::formatTime(plan.totalDuration());
+        << "Duration: ~" << no_reencode::formatTime(plan.totalDuration());
     showInfo(kTitle, msg.str(), BasicUI::Icon::Information);
 }
 
-void OnExportLosslessAuto(const CommandContext& context) {
-    runLosslessExport(context.project, lossless::ExportMode::Auto, false, false);
+void OnExportNoReencodeAuto(const CommandContext& context) {
+    runExportNoReencode(context.project, no_reencode::ExportMode::Auto, false, false);
 }
 
-void OnExportLosslessRemoveLabels(const CommandContext& context) {
-    runLosslessExport(context.project, lossless::ExportMode::Labels, true, false);
+void OnExportNoReencodeRemoveLabels(const CommandContext& context) {
+    runExportNoReencode(context.project, no_reencode::ExportMode::Labels, true, false);
 }
 
-void OnExportLosslessSplit(const CommandContext& context) {
-    runLosslessExport(context.project, lossless::ExportMode::Auto, false, true);
+void OnExportNoReencodeSplit(const CommandContext& context) {
+    runExportNoReencode(context.project, no_reencode::ExportMode::Auto, false, true);
 }
 
 void RegisterMenuItems() {
     using namespace MenuRegistry;
     static AttachedItem sAttachment{
         Menu(
-            wxT("ExportLossless"),
-            XXO("Export &Lossless (No Re-encoding)"),
+            wxT("ExportNoReencode"),
+            XXO("Export &Without Re-encoding"),
             Command(
-                wxT("ExportLosslessAuto"),
-                XXO("Export &Lossless (FFmpeg -c copy)..."),
-                OnExportLosslessAuto,
+                wxT("ExportNoReencodeAuto"),
+                XXO("Export &Without Re-encoding (FFmpeg -c copy)..."),
+                OnExportNoReencodeAuto,
                 AlwaysEnabledFlag),
             Command(
-                wxT("ExportLosslessRemoveLabels"),
-                XXO("Export Lossless — &Remove Labeled Regions..."),
-                OnExportLosslessRemoveLabels,
+                wxT("ExportNoReencodeRemoveLabels"),
+                XXO("Export Without Re-encoding — &Remove Labeled Regions..."),
+                OnExportNoReencodeRemoveLabels,
                 AlwaysEnabledFlag),
             Command(
-                wxT("ExportLosslessSplit"),
-                XXO("Export Lossless — &Split to Files..."),
-                OnExportLosslessSplit,
+                wxT("ExportNoReencodeSplit"),
+                XXO("Export Without Re-encoding — &Split to Files..."),
+                OnExportNoReencodeSplit,
                 AlwaysEnabledFlag)),
         Placement{wxT("File/Import-Export"), {OrderingHint::After, wxT("Export")}}};
 }

@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace lossless {
+namespace no_reencode {
 
 enum class ExportMode {
     Auto,
@@ -172,4 +172,4 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     bool applyProjectTags = false,
     const std::string& ffmpegBin = "ffmpeg");
 
-} // namespace lossless
+} // namespace no_reencode

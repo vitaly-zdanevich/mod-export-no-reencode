@@ -42,14 +42,12 @@ class SampleTest(unittest.TestCase):
 '''
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "audacity_lossless_export").mkdir()
+            (root / "mod_export_no_reencode").mkdir()
             (root / "tests").mkdir()
             (root / "tools").mkdir()
-            (root / "audacity_lossless_export" / "core.py").write_text(
-                sample_prod, encoding="utf-8"
-            )
-            (root / "audacity-lossless-export").write_text(
-                "#!/usr/bin/env python3\nfrom audacity_lossless_export.cli import main\nmain()\n",
+            (root / "mod_export_no_reencode" / "core.py").write_text(sample_prod, encoding="utf-8")
+            (root / "mod-export-no-reencode").write_text(
+                "#!/usr/bin/env python3\nfrom mod_export_no_reencode.cli import main\nmain()\n",
                 encoding="utf-8",
             )
             (root / "tests" / "test_core.py").write_text(sample_test, encoding="utf-8")
@@ -59,8 +57,8 @@ class SampleTest(unittest.TestCase):
             prod, tests = compute_counts(
                 root,
                 {
-                    "audacity_lossless_export/core.py",
-                    "audacity-lossless-export",
+                    "mod_export_no_reencode/core.py",
+                    "mod-export-no-reencode",
                     "tests/test_core.py",
                     "tools/test_helper.py",
                     "tools/helper.py",
@@ -70,8 +68,8 @@ class SampleTest(unittest.TestCase):
             self.assertEqual(
                 prod,
                 {
-                    "audacity-lossless-export": 2,
-                    "audacity_lossless_export/core.py": 4,
+                    "mod-export-no-reencode": 2,
+                    "mod_export_no_reencode/core.py": 4,
                 },
             )
             # test_core.py: import, class, def, value=, assertEqual = 5 lines; test_helper.py = 1

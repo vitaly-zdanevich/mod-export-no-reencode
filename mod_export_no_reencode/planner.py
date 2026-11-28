@@ -1,4 +1,4 @@
-"""Convert parsed Audacity project tracks/clips or labels into lossless cut segments."""
+"""Convert parsed Audacity project tracks/clips or labels into stream-copy cut segments."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ DURATION_MISMATCH_TOLERANCE_SEC = 0.25
 
 
 class PlanningError(ValueError):
-    """Raised when a lossless export plan cannot be constructed."""
+    """Raised when a stream-copy export plan cannot be constructed."""
 
 
 @dataclass(frozen=True)
@@ -332,7 +332,7 @@ def build_export_plan(
     label_track: str | None = None,
     invert: bool = False,
 ) -> ExportPlan:
-    """Build a validated lossless cut plan from a parsed Audacity project or labels file."""
+    """Build a validated stream-copy cut plan from a parsed Audacity project or labels file."""
     warnings: list[str] = []
 
     if project.has_autosave and not project.used_autosave:

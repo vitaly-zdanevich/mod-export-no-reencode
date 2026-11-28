@@ -120,7 +120,7 @@ def refresh(root: Path | str) -> None:
     entries = index_entries(root_path)
     check_badge_worktree(root_path, entries)
 
-    with tempfile.TemporaryDirectory(prefix="aup-lossless-staged-badges-") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="mod-export-no-reencode-staged-badges-") as tmp_dir:
         snapshot = Path(tmp_dir)
         export_index(root_path, entries, snapshot)
         counter = snapshot / COUNTER_REL
@@ -180,7 +180,7 @@ def main() -> int:
             if isinstance(err, subprocess.CalledProcessError) and err.stderr
             else str(err)
         )
-        print(f"audacity-lossless-export badge hook: {detail}", file=sys.stderr)
+        print(f"mod-export-no-reencode badge hook: {detail}", file=sys.stderr)
         return 1
     return 0
 

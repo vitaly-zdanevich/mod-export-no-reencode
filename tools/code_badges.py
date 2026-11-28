@@ -2,8 +2,8 @@
 """Generate and verify deterministic README badges for production and test LOC.
 
 Counts nonblank, noncomment, nondocstring physical code lines tracked by Git:
-- `docs/badges/production-code.svg`: runtime code in `audacity_lossless_export/**/*.py`,
-  `audacity-lossless-export`, and `audacity3-module/*.{h,cpp}` (excluding `test_*.cpp`).
+- `docs/badges/production-code.svg`: runtime code in `mod_export_no_reencode/**/*.py`,
+  `mod-export-no-reencode`, and `audacity3-module/*.{h,cpp}` (excluding `test_*.cpp`).
 - `docs/badges/test-code.svg`: test code in `tests/**/*.py`, `tools/test_*.py`,
   and `audacity3-module/test_*.cpp`.
 """
@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_BADGE = Path("docs/badges/production-code.svg")
 TEST_BADGE = Path("docs/badges/test-code.svg")
 README_PATH = Path("README.md")
-PRODUCTION_ENTRYPOINTS = frozenset({"audacity-lossless-export"})
+PRODUCTION_ENTRYPOINTS = frozenset({"mod-export-no-reencode"})
 
 
 def python_code_line_numbers(source: bytes) -> set[int]:
@@ -117,7 +117,7 @@ def compute_counts(root: Path, tracked: set[str]) -> tuple[dict[str, int], dict[
     for rel in sorted(tracked):
         path = PurePosixPath(rel)
         is_py_prod = (
-            rel.startswith("audacity_lossless_export/") and path.suffix == ".py"
+            rel.startswith("mod_export_no_reencode/") and path.suffix == ".py"
         ) or rel in PRODUCTION_ENTRYPOINTS
         is_py_test = path.suffix == ".py" and (
             rel.startswith("tests/") or (rel.startswith("tools/") and path.name.startswith("test_"))

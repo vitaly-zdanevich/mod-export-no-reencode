@@ -1,4 +1,4 @@
-#include "LosslessCore.h"
+#include "NoReencodeCore.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,7 +20,7 @@
 
 namespace fs = std::filesystem;
 
-namespace lossless {
+namespace no_reencode {
 namespace {
 
 constexpr double kMinSegmentSec = 1e-3;
@@ -900,7 +900,7 @@ std::string exportConcat(
     }
 
     // Create temporary directory for intermediate stream-copied segments
-    std::string tmpl = (fs::temp_directory_path(ec) / "aup_lossless_mod_XXXXXX").string();
+    std::string tmpl = (fs::temp_directory_path(ec) / "aup_no_reencode_mod_XXXXXX").string();
     std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
     tmplBuf.push_back('\0');
     char* created = ::mkdtemp(tmplBuf.data());
@@ -1020,4 +1020,4 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     return {written, {}};
 }
 
-} // namespace lossless
+} // namespace no_reencode

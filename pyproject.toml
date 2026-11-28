@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "audacity-lossless-export"
+name = "mod-export-no-reencode"
 version = "0.1.0"
-description = "Lossless FFmpeg stream-copy exporter driven by Audacity projects (.aup3/.aup4/.aup) or label files."
+description = "Export cuts and splits from Audacity projects (.aup3/.aup4/.aup), label files, or live Audacity 3 via FFmpeg -c copy without re-encoding."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Vitaly Zdanevich" }]
@@ -20,10 +20,10 @@ dev = [
 ]
 
 [project.scripts]
-audacity-lossless-export = "audacity_lossless_export.cli:main"
+mod-export-no-reencode = "mod_export_no_reencode.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["audacity_lossless_export*"]
+include = ["mod_export_no_reencode*"]
 
 [tool.ruff]
 target-version = "py310"
@@ -48,7 +48,7 @@ ignore = [
 python_version = "3.10"
 strict = true
 warn_unreachable = true
-files = ["audacity_lossless_export", "tools", "tests"]
+files = ["mod_export_no_reencode", "tools", "tests"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

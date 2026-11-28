@@ -1,4 +1,4 @@
-"""Unit and end-to-end FFmpeg tests for audacity-lossless-export."""
+"""Unit and end-to-end FFmpeg tests for mod-export-no-reencode."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audacity_lossless_export.aup import (
+from mod_export_no_reencode.aup import (
     FT_CHAR_SIZE,
     FT_END_TAG,
     FT_NAME,
@@ -23,9 +23,9 @@ from audacity_lossless_export.aup import (
     encode_binary_xml,
     load_project,
 )
-from audacity_lossless_export.cli import main
-from audacity_lossless_export.ffmpeg import probe_media
-from audacity_lossless_export.planner import PlanningError, build_export_plan
+from mod_export_no_reencode.cli import main
+from mod_export_no_reencode.ffmpeg import probe_media
+from mod_export_no_reencode.planner import PlanningError, build_export_plan
 
 
 def _write_aup3(

@@ -589,6 +589,9 @@ def _extract_project_tree(
 def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
     resolved = path.resolve()
     encoded = quote(str(resolved), safe="/:")
+    has_wal = Path(f"{resolved}-wal").exists()
+    if not has_wal:
+        return sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True)
     try:
         return sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
     except sqlite3.OperationalError:

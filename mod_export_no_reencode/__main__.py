@@ -1,4 +1,4 @@
-"""Allow running with `python3 -m audacity_lossless_export`."""
+"""Allow running with `python3 -m mod_export_no_reencode`."""
 
 from .cli import main
 

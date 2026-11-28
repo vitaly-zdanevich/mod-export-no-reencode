@@ -220,7 +220,7 @@ def export_concat(
     verbose: bool = False,
     ffmpeg_bin: str = "ffmpeg",
 ) -> list[list[str]]:
-    """Export one or more segments losslessly into a single output file."""
+    """Export one or more segments without re-encoding into a single output file."""
     if not segments:
         raise ValueError("segments must not be empty")
 
@@ -254,7 +254,7 @@ def export_concat(
         _run_cmd(cmd, dry_run=dry_run, verbose=verbose)
         return commands
 
-    # Multiple segments: extract each segment losslessly, then concatenate with -f concat -c copy.
+    # Multiple segments: extract each segment with stream copy, then concatenate with -f concat -c copy.
     ext = output_path.suffix or media_info.path.suffix
     if dry_run:
         tmp_dir = Path("<temp_dir>")
@@ -300,7 +300,7 @@ def export_concat(
         _run_cmd(concat_cmd, dry_run=True, verbose=verbose)
         return commands
 
-    with tempfile.TemporaryDirectory(prefix="aup_lossless_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="aup_no_reencode_") as tmp_str:
         tmp_dir = Path(tmp_str)
         seg_paths = []
         for idx, seg in enumerate(segments, start=1):
@@ -364,7 +364,7 @@ def export_split(
     verbose: bool = False,
     ffmpeg_bin: str = "ffmpeg",
 ) -> tuple[list[Path], list[list[str]]]:
-    """Export each segment losslessly as a separate file inside output_dir."""
+    """Export each segment without re-encoding as a separate file inside output_dir."""
     if not segments:
         raise ValueError("segments must not be empty")
 
