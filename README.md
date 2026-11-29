@@ -6,6 +6,8 @@
 
 Standalone, zero-dependency Python CLI **and native Audacity 3 C++ module (`mod-export-no-reencode.so`)** that read cuts and splits from Audacity (`.aup3`/`.aup4`/`.aup`, exported label `.txt`, live `mod-script-pipe`, or directly inside Audacity 3's **File** menu) and apply them to the original compressed media file using `ffmpeg -c copy` — **without re-encoding**.
 
+![File > Export Without Re-encoding submenu in Audacity 3](docs/screenshot.webp)
+
 ## Why
 
 Audacity decodes every imported file (MP3, M4A/AAC, Opus, Ogg Vorbis, etc.) into uncompressed PCM blocks and always re-encodes on export, causing generational quality loss even for simple trims or cuts. This tool lets you use Audacity's waveform UI to decide what to keep or cut, then executes the actual slicing and concatenation on the original file with FFmpeg stream copy (`-c copy`) without re-encoding.
