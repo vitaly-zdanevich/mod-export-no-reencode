@@ -10,9 +10,10 @@ Standalone, zero-dependency Python CLI **and native Audacity 3 C++ module (`mod-
 
 Audacity decodes every imported file (MP3, M4A/AAC, Opus, Ogg Vorbis, etc.) into uncompressed PCM blocks and always re-encodes on export, causing generational quality loss even for simple trims or cuts. This tool lets you use Audacity's waveform UI to decide what to keep or cut, then executes the actual slicing and concatenation on the original file with FFmpeg stream copy (`-c copy`) without re-encoding.
 
-## Requirements
+## Requirements & platform support
 
-- Python 3.10+ (standard library only at runtime — no third-party Python dependencies)
+- **Native Audacity 3 C++ module (`mod-export-no-reencode.so`):** **Linux only** (Audacity 3.7.x with wxGTK 3.2; not supported on Windows or macOS).
+- **Standalone Python CLI (`mod-export-no-reencode`):** Cross-platform Python 3.10+ (standard library only, no third-party Python dependencies; tested on Linux).
 - `ffmpeg` and `ffprobe` on `PATH`
 
 ## How to use
@@ -121,15 +122,23 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 | `-y`, `--overwrite` | Allow overwriting existing output file(s) |
 | `-v`, `--verbose` | Print FFmpeg commands as they run |
 
-### Native Audacity 3 GUI module (`File > Export Without Re-encoding`)
+### Native Audacity 3 GUI module (`File > Export Without Re-encoding`, Linux only)
 
-`audacity3-module/` builds a native C++ module (`mod-export-no-reencode.so`) that adds a real **File > Export Without Re-encoding** submenu directly below **File > Export Audio...** inside Audacity 3:
+`audacity3-module/` builds a **Linux-only** native C++ module (`mod-export-no-reencode.so`) that adds a real **File > Export Without Re-encoding** submenu directly below **File > Export Audio...** inside Audacity 3:
 
 - **Export Without Re-encoding (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, opens Audacity's native **Edit Metadata Tags** dialog, preserves timeline gaps as silence, and runs `ffmpeg -c copy`.
 - **Export Without Re-encoding — Remove Labeled Regions...** — cuts out labeled regions without re-encoding.
 - **Export Without Re-encoding — Split to Files...** — exports each clip/label segment to a separate stream-copied file.
 
-Build and install into your user Audacity modules directory (`~/.audacity-data/modules/` or `~/.local/share/audacity/modules/`):
+On Gentoo Linux, you can install both the CLI and the Audacity 3 module from [`vitaly-zdanevich-overlay`](https://github.com/vitaly-zdanevich/gentoo-overlay):
+
+```sh
+eselect repository enable vitaly-zdanevich-overlay
+emaint sync -r vitaly-zdanevich-overlay
+emerge --ask media-sound/mod-export-no-reencode
+```
+
+Or build and install manually into your user Audacity modules directory (`~/.audacity-data/modules/` or `~/.local/share/audacity/modules/`):
 
 ```sh
 ./audacity3-module/build.sh --audacity-src ~/p/audacity --install
@@ -137,7 +146,7 @@ Build and install into your user Audacity modules directory (`~/.audacity-data/m
 
 Then in Audacity 3: open **Edit > Preferences > Modules**, set **`mod-export-no-reencode`** to **Enabled**, and restart Audacity.
 
-*(Requirements for building the C++ module: `cmake`, C++17 compiler, `wx-config` for wxGTK 3.2, installed Audacity 3 `lib-*.so`, and an Audacity git clone/source tree matching your installed Audacity version. Note that Audacity 3 modules must match your installed Audacity major.minor ABI and be rebuilt when Audacity is upgraded.)*
+*(Requirements for building the C++ module on Linux: `cmake`, C++17 compiler, `wx-config` for wxGTK 3.2, installed Audacity 3 `lib-*.so`, and an Audacity git clone/source tree matching your installed Audacity version. Note that Audacity 3 modules must match your installed Audacity major.minor ABI and be rebuilt when Audacity is upgraded.)*
 
 ## How it works
 
