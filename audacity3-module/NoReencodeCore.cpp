@@ -210,7 +210,8 @@ std::vector<std::string> buildExtractArgs(
     const Segment& seg,
     const std::string& outputPath,
     const std::vector<std::pair<std::string, std::string>>& extraMetadata,
-    bool isIntermediate = false) {
+    bool isIntermediate = false,
+    bool replaceMetadata = false) {
     std::vector<std::string> args = {
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
     };
@@ -227,7 +228,7 @@ std::vector<std::string> buildExtractArgs(
     appendStreamMapArgs(probe, args);
     if (!isIntermediate) {
         args.push_back("-map_metadata");
-        args.push_back("0");
+        args.push_back(replaceMetadata ? "-1" : "0");
     }
     for (const auto& [k, v] : extraMetadata) {
         args.push_back("-metadata");
@@ -245,6 +246,20 @@ std::vector<std::string> buildExtractArgs(
     args.push_back("make_zero");
     args.push_back(outputPath);
     return args;
+}
+
+void upsertMetadata(
+    std::vector<std::pair<std::string, std::string>>& meta,
+    const std::string& key,
+    const std::string& value) {
+    const std::string targetLower = toLower(key);
+    for (auto& entry : meta) {
+        if (toLower(entry.first) == targetLower) {
+            entry.second = value;
+            return;
+        }
+    }
+    meta.emplace_back(key, value);
 }
 
 bool writeSilentMp3File(
@@ -1101,7 +1116,8 @@ std::string exportConcat(
     const std::string& outputPath,
     const std::vector<std::pair<std::string, std::string>>& projectTags,
     bool applyProjectTags,
-    const std::string& ffmpegBin) {
+    const std::string& ffmpegBin,
+    bool replaceMetadata) {
     if (segments.empty()) {
         return "No segments to export.";
     }
@@ -1125,7 +1141,8 @@ std::string exportConcat(
         if (segments[0].isSilence) {
             return generateSilenceFile(probe, segments[0].duration(), outputPath, ffmpegBin);
         }
-        const auto args = buildExtractArgs(ffmpegBin, probe, segments[0], outputPath, extraMeta, false);
+        const auto args = buildExtractArgs(
+            ffmpegBin, probe, segments[0], outputPath, extraMeta, false, replaceMetadata);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return "ffmpeg failed: " + trim(res.stderrText);
@@ -1169,7 +1186,7 @@ std::string exportConcat(
             }
         } else {
             const auto args =
-                buildExtractArgs(ffmpegBin, probe, segments[i], segFile.string(), {}, true);
+                buildExtractArgs(ffmpegBin, probe, segments[i], segFile.string(), {}, true, false);
             const auto res = runProcess(args);
             if (res.exitCode != 0) {
                 return "ffmpeg segment extract failed: " + trim(res.stderrText);
@@ -1189,10 +1206,20 @@ std::string exportConcat(
     std::vector<std::string> concatArgs = {
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
         "-f", "concat", "-safe", "0", "-i", concatFile.string(),
-        "-i", probe.path,
-        "-map", "0",
-        "-map_metadata", "1",
     };
+    if (replaceMetadata) {
+        concatArgs.push_back("-map");
+        concatArgs.push_back("0");
+        concatArgs.push_back("-map_metadata");
+        concatArgs.push_back("-1");
+    } else {
+        concatArgs.push_back("-i");
+        concatArgs.push_back(probe.path);
+        concatArgs.push_back("-map");
+        concatArgs.push_back("0");
+        concatArgs.push_back("-map_metadata");
+        concatArgs.push_back("1");
+    }
     for (const auto& [k, v] : extraMeta) {
         concatArgs.push_back("-metadata");
         concatArgs.push_back(k + "=" + v);
@@ -1214,7 +1241,8 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const std::string& outputDir,
     const std::vector<std::pair<std::string, std::string>>& projectTags,
     bool applyProjectTags,
-    const std::string& ffmpegBin) {
+    const std::string& ffmpegBin,
+    bool replaceMetadata) {
     std::vector<std::string> written;
     std::vector<Segment> audioSegments;
     for (const auto& seg : segments) {
@@ -1256,11 +1284,13 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
         const fs::path outFile = outDir / candidate;
         auto segMeta = baseMeta;
         if (!seg.label.empty()) {
-            segMeta.emplace_back("title", seg.label);
+            upsertMetadata(segMeta, "title", seg.label);
         }
-        segMeta.emplace_back("track", std::to_string(i + 1) + "/" + std::to_string(audioSegments.size()));
+        upsertMetadata(
+            segMeta, "track", std::to_string(i + 1) + "/" + std::to_string(audioSegments.size()));
 
-        const auto args = buildExtractArgs(ffmpegBin, probe, seg, outFile.string(), segMeta, false);
+        const auto args = buildExtractArgs(
+            ffmpegBin, probe, seg, outFile.string(), segMeta, false, replaceMetadata);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return {written, "ffmpeg split failed on " + outFile.string() + ": " + trim(res.stderrText)};

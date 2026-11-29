@@ -51,7 +51,7 @@ if(AUDACITY_HEADERS_DIR AND AUDACITY_LIB_DIR)
         INSTALL_RPATH "${AUDACITY_LIB_DIR}"
     )
 
-    target_link_libraries(mod-export-no-reencode PRIVATE no_reencode_core ${WX_LIBS})
+    target_link_libraries(mod-export-no-reencode PRIVATE no_reencode_core ${WX_LIBS} ${CMAKE_DL_LIBS})
     target_compile_options(mod-export-no-reencode PRIVATE ${WX_CXXFLAGS} -Wall -Wextra)
     target_compile_definitions(mod-export-no-reencode PRIVATE
         "AUDACITY_VERSION_STRING=L\"${AUDACITY_VERSION_STRING}\""

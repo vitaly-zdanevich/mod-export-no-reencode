@@ -174,7 +174,8 @@ std::string exportConcat(
     const std::string& outputPath,
     const std::vector<std::pair<std::string, std::string>>& projectTags = {},
     bool applyProjectTags = false,
-    const std::string& ffmpegBin = "ffmpeg");
+    const std::string& ffmpegBin = "ffmpeg",
+    bool replaceMetadata = false);
 
 std::pair<std::vector<std::string>, std::string> exportSplit(
     const MediaProbe& probe,
@@ -182,6 +183,7 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const std::string& outputDir,
     const std::vector<std::pair<std::string, std::string>>& projectTags = {},
     bool applyProjectTags = false,
-    const std::string& ffmpegBin = "ffmpeg");
+    const std::string& ffmpegBin = "ffmpeg",
+    bool replaceMetadata = false);
 
 } // namespace no_reencode

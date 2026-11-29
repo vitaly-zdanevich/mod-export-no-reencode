@@ -175,7 +175,7 @@ int main() {
         CHECK(outProbe.duration.has_value());
         CHECK(std::abs(*outProbe.duration - 4.0) < 0.15);
 
-        // Real MP3 concat WITH 2.0s silence gap between clips
+        // Real MP3 concat WITH 2.0s silence gap between clips + replaceMetadata
         const fs::path outWithGap = tmpDir / "out_gap.mp3";
         const std::vector<no_reencode::Segment> gapSegs = {
             {0.0, 2.0, "Part 1", false},
@@ -183,13 +183,22 @@ int main() {
             {4.0, 6.0, "Part 2", false},
         };
         const std::string gapErr = no_reencode::exportConcat(
-            probe, gapSegs, outWithGap.string(), {{"TITLE", "C++ Gap Silence"}}, true);
+            probe, gapSegs, outWithGap.string(), {{"TITLE", "C++ Gap Silence"}}, true, "ffmpeg", true);
         CHECK(gapErr.empty());
         const auto gapProbe = no_reencode::probeMedia(outWithGap.string());
         CHECK(gapProbe.ok());
         CHECK(gapProbe.audioCodec == "mp3");
         CHECK(gapProbe.duration.has_value());
         CHECK(std::abs(*gapProbe.duration - 6.0) < 0.15);
+
+        // Verify replaceMetadata wrote TITLE and removed original ARTIST tag
+        const auto tagCheck = no_reencode::runProcess({
+            "ffprobe", "-v", "error", "-show_entries", "format_tags",
+            "-of", "default=noprint_wrappers=1", outWithGap.string(),
+        });
+        CHECK(tagCheck.exitCode == 0);
+        CHECK(tagCheck.stdoutText.find("C++ Gap Silence") != std::string::npos);
+        CHECK(tagCheck.stdoutText.find("Fixture Artist") == std::string::npos);
 
         const fs::path splitDir = tmpDir / "splits";
         const auto [files, splitErr] = no_reencode::exportSplit(probe, segs, splitDir.string());

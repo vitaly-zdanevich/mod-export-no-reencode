@@ -125,7 +125,7 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 
 `audacity3-module/` builds a native C++ module (`mod-export-no-reencode.so`) that adds a real **File > Export Without Re-encoding** submenu directly below **File > Export Audio...** inside Audacity 3:
 
-- **Export Without Re-encoding (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, and runs `ffmpeg -c copy`.
+- **Export Without Re-encoding (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, opens Audacity's native **Edit Metadata Tags** dialog, preserves timeline gaps as silence, and runs `ffmpeg -c copy`.
 - **Export Without Re-encoding — Remove Labeled Regions...** — cuts out labeled regions without re-encoding.
 - **Export Without Re-encoding — Split to Files...** — exports each clip/label segment to a separate stream-copied file.
 

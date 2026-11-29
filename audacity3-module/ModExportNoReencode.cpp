@@ -13,6 +13,7 @@
 #include "NoReencodeCore.h"
 
 #include <cmath>
+#include <dlfcn.h>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -26,6 +27,7 @@
 #include "BasicUI.h"
 #include "CommandContext.h"
 #include "CommandFlag.h"
+#include "CommandManager.h"
 #include "Envelope.h"
 #include "LabelTrack.h"
 #include "MenuRegistry.h"
@@ -218,11 +220,36 @@ bool confirmWarnings(const std::string& title, const std::vector<std::string>& w
     return res == BasicUI::MessageBoxResult::Yes;
 }
 
+std::vector<std::pair<std::string, std::string>> readProjectTags(const AudacityProject& project) {
+    std::vector<std::pair<std::string, std::string>> result;
+    const auto& tags = Tags::Get(project);
+    for (const auto& [name, value] : tags.GetRange()) {
+        result.emplace_back(toUtf8(name), toUtf8(value));
+    }
+    return result;
+}
+
+bool showMetadataTagsDialog(const CommandContext& context) {
+    using EditProjectMetadataFn = bool (*)(
+        AudacityProject&, const TranslatableString&, const TranslatableString&);
+    void* sym = ::dlsym(
+        RTLD_DEFAULT,
+        "_ZN16TagsEditorDialog19EditProjectMetadataER15AudacityProjectRK18TranslatableStringS4_");
+    if (sym != nullptr) {
+        auto fn = reinterpret_cast<EditProjectMetadataFn>(sym);
+        return fn(context.project, XO("Edit Metadata Tags"), XO("Exported Tags"));
+    }
+    CommandManager::Get(context.project)
+        .HandleTextualCommand(wxT("EditMetaData"), context, AlwaysEnabledFlag, true);
+    return true;
+}
+
 void runExportNoReencode(
-    AudacityProject& project,
+    const CommandContext& context,
     no_reencode::ExportMode mode,
     bool invert,
     bool split) {
+    auto& project = context.project;
     const std::string kTitle = "Export Without Re-encoding (FFmpeg -c copy)";
     const auto snap = captureProjectSnapshot(project);
 
@@ -281,7 +308,7 @@ void runExportNoReencode(
     const std::string stem = srcPath.stem().string();
     const std::string parentDir = srcPath.parent_path().string();
 
-    // 4. Ask for output destination and execute ffmpeg -c copy
+    // 4. Ask for output destination, show Audacity's "Edit Metadata Tags", then execute ffmpeg -c copy
     if (split) {
         wxDirDialog dirDlg(
             nullptr,
@@ -292,8 +319,12 @@ void runExportNoReencode(
             return;
         }
         const std::string outDir = toUtf8(dirDlg.GetPath());
+        if (!showMetadataTagsDialog(context)) {
+            return;
+        }
+        const auto updatedTags = readProjectTags(project);
         const auto [written, err] =
-            no_reencode::exportSplit(probe, plan.segments, outDir, snap.tags, true);
+            no_reencode::exportSplit(probe, plan.segments, outDir, updatedTags, true, "ffmpeg", true);
         if (!err.empty()) {
             showInfo(kTitle, err, BasicUI::Icon::Error);
             return;
@@ -322,8 +353,13 @@ void runExportNoReencode(
     }
     const std::string outFile = toUtf8(saveDlg.GetPath());
 
+    if (!showMetadataTagsDialog(context)) {
+        return;
+    }
+    const auto updatedTags = readProjectTags(project);
+
     const std::string err =
-        no_reencode::exportConcat(probe, plan.segments, outFile, snap.tags, true);
+        no_reencode::exportConcat(probe, plan.segments, outFile, updatedTags, true, "ffmpeg", true);
     if (!err.empty()) {
         showInfo(kTitle, err, BasicUI::Icon::Error);
         return;
@@ -353,15 +389,15 @@ void runExportNoReencode(
 }
 
 void OnExportNoReencodeAuto(const CommandContext& context) {
-    runExportNoReencode(context.project, no_reencode::ExportMode::Auto, false, false);
+    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, false);
 }
 
 void OnExportNoReencodeRemoveLabels(const CommandContext& context) {
-    runExportNoReencode(context.project, no_reencode::ExportMode::Labels, true, false);
+    runExportNoReencode(context, no_reencode::ExportMode::Labels, true, false);
 }
 
 void OnExportNoReencodeSplit(const CommandContext& context) {
-    runExportNoReencode(context.project, no_reencode::ExportMode::Auto, false, true);
+    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, true);
 }
 
 void RegisterMenuItems() {
