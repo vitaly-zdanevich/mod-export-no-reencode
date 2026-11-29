@@ -24,7 +24,12 @@ set(AUDACITY_LIB_DIR "" CACHE PATH "Directory containing installed Audacity lib-
 set(AUDACITY_VERSION_STRING "3.7.7" CACHE STRING "Audacity version string returned by GetVersionString()")
 
 if(AUDACITY_HEADERS_DIR AND AUDACITY_LIB_DIR)
-    find_program(WX_CONFIG_BIN wx-config REQUIRED)
+    if(NOT WX_CONFIG_BIN AND DEFINED ENV{WX_CONFIG} AND NOT "$ENV{WX_CONFIG}" STREQUAL "")
+        set(WX_CONFIG_BIN "$ENV{WX_CONFIG}" CACHE FILEPATH "Path to wx-config executable")
+    endif()
+    if(NOT WX_CONFIG_BIN)
+        find_program(WX_CONFIG_BIN wx-config REQUIRED)
+    endif()
     execute_process(
         COMMAND "${WX_CONFIG_BIN}" --cxxflags
         OUTPUT_VARIABLE WX_CXXFLAGS_STR
