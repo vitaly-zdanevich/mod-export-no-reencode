@@ -171,6 +171,18 @@ def sanitize_filename(name: str, max_length: int = 80) -> str:
     return cleaned
 
 
+def _use_output_side_seek(media_info: MediaInfo, stream_selection: str) -> bool:
+    """Use packet-accurate output-side -ss/-t for Ogg audio (avoids ~0.5-1s Ogg page snaps)."""
+    if media_info.video_streams and stream_selection != "audio":
+        return False
+    fmt_names = {part.strip().lower() for part in media_info.format_name.split(",") if part.strip()}
+    if "ogg" in fmt_names or media_info.path.suffix.lower() in (".ogg", ".oga", ".opus"):
+        return True
+    if media_info.audio_streams:
+        return media_info.audio_streams[0].codec_name.lower() in ("vorbis", "opus")
+    return False
+
+
 def _build_extract_cmd(
     ffmpeg_exe: str,
     media_info: MediaInfo,
@@ -190,12 +202,24 @@ def _build_extract_cmd(
         "warning",
         "-y" if overwrite else "-n",
     ]
-    if segment.start > END_EPSILON_SEC:
-        cmd.extend(["-ss", _format_ts(segment.start)])
-    if media_info.duration is None or segment.end < media_info.duration - END_EPSILON_SEC:
-        cmd.extend(["-to", _format_ts(segment.end)])
+    need_start = segment.start > END_EPSILON_SEC
+    need_end = media_info.duration is None or segment.end < media_info.duration - END_EPSILON_SEC
 
-    cmd.extend(["-i", str(media_info.path)])
+    if _use_output_side_seek(media_info, stream_selection):
+        # Output-side -ss / -t for Ogg audio gives packet-level precision
+        # instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
+        cmd.extend(["-i", str(media_info.path)])
+        if need_start:
+            cmd.extend(["-ss", _format_ts(segment.start)])
+        if need_end:
+            cmd.extend(["-t", _format_ts(segment.duration)])
+    else:
+        if need_start:
+            cmd.extend(["-ss", _format_ts(segment.start)])
+        if need_end:
+            cmd.extend(["-to", _format_ts(segment.end)])
+        cmd.extend(["-i", str(media_info.path)])
+
     cmd.extend(_stream_map_args(media_info, stream_selection))
     if preserve_metadata and not is_intermediate:
         cmd.extend(["-map_metadata", "0"])

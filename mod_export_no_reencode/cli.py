@@ -321,9 +321,15 @@ def main(argv: list[str] | None = None) -> int:
     elif args.all_streams:
         stream_selection = "all"
 
+    primary_audio_codec = (
+        media_info.audio_streams[0].codec_name.lower() if media_info.audio_streams else ""
+    )
+    is_vorbis = primary_audio_codec == "vorbis"
+
     preserve_gaps = (
         not args.split
         and not args.collapse_gaps
+        and not is_vorbis
         and not (bool(media_info.video_streams) and stream_selection != "audio")
     )
 
@@ -340,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
     except PlanningError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    if is_vorbis and not args.collapse_gaps and plan.collapsed_gaps:
+        plan.warnings.append(
+            "Ogg Vorbis clips cannot reliably concatenate with generated silence due to "
+            "encoder-specific codebook headers; collapsing timeline gaps (joining clips directly)."
+        )
 
     if media_info.has_attached_pic and not args.all_streams and not args.audio_only:
         plan.warnings.append(

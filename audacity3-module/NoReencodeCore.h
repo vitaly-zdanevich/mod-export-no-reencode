@@ -103,6 +103,8 @@ struct ExportPlan {
     std::vector<Segment> segments;
     std::vector<std::string> warnings;
     std::string error;
+    bool hasDestructiveEditWarning = false;
+    bool collapsedGaps = false;
 
     bool ok() const { return error.empty() && !segments.empty(); }
     double totalDuration() const {

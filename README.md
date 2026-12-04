@@ -85,7 +85,7 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 1. **Live Audacity 3 workflow (`--live`, zero files to save or pass):**
    - Enable `mod-script-pipe` once in Audacity 3 (*Preferences > Modules > mod-script-pipe = Enabled*, then restart Audacity).
    - Open your audio file in Audacity and either:
-     - Use **Split Delete (`Ctrl+Alt+K`)** to cut out unwanted sections without moving remaining clips (keeping timeline `[start, end]` aligned with the original file), or
+     - Use **Edit > Remove Special > Delete and leave gap (`Ctrl+Alt+K`)** (Split Delete) to cut out unwanted sections without moving remaining clips (keeping timeline `[start, end]` aligned with the original file), or
      - Mark regions with a **Label Track (`Ctrl+B`)**.
    - Run `./mod-export-no-reencode --live` (or `--live --mode labels --invert`).
 2. **Label Track workflow (most reliable for `.aup3` / `.txt`):**
@@ -97,8 +97,8 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
    - Save the `.aup3` project (or export *File > Export > Export Labels...* to `.txt`).
 3. **Non-destructive Clip workflow (`.aup3` / `.aup` with full move/reorder/trim support):**
    - Import a single audio file into Audacity.
-   - Use only **Split** (`Ctrl+I`), **edge trimming** (dragging clip edges), **Delete Clip**, and **reordering**.
-   - Avoid destructive Delete/Cut (`Backspace` / `Delete` / `Ctrl+K`) inside a clip — Audacity splices the internal PCM sequence directly and drops the mapping to the original file's timestamps. The CLI detects this by comparing the clip sequence length against `ffprobe`'s duration and emits a warning.
+   - Use only **Split** (`Ctrl+I`), **Edit > Remove Special > Delete and leave gap (`Ctrl+Alt+K`)**, **edge trimming** (dragging clip edges), **Delete Clip**, and **reordering**.
+   - Avoid ordinary destructive Delete/Cut (`Backspace` / `Delete` / `Ctrl+K`) inside a clip — Audacity splices the internal PCM sequence directly and drops the mapping to the original file's timestamps. Both the CLI and the Audacity 3 GUI module detect this by comparing the clip sequence length against `ffprobe`'s duration and warn (with **No/Cancel** as the default button in the GUI).
 
 ### CLI options
 
@@ -166,15 +166,15 @@ Then in Audacity 3: open **Edit > Preferences > Modules**, set **`mod-export-no-
    - Non-copyable edits — active master/track realtime effects, track gain != 1.0 or pan != 0.0, pitch/speed stretching, non-unity clip envelopes, clip overlaps, and sequence-vs-media duration mismatches from destructive cuts — produce explicit warnings (and fail under `--strict`). Timeline gaps between clips are automatically filled with matching silent frames.
 4. **Stream-copy execution (`mod_export_no_reencode/ffmpeg.py`):**
    - Probes the source media with `ffprobe` for duration, codecs, and stream dispositions. When the only video stream is embedded album cover art (`attached_pic`), audio-only mapping (`-map 0:a`) is chosen by default so single-frame cover streams do not break FFmpeg's concat muxer (override with `--all-streams`).
-   - **Single segment:** runs a single `ffmpeg -ss ... -to ... -i input -c copy -avoid_negative_ts make_zero output`.
+   - **Single segment:** runs a single `ffmpeg -ss ... -to ... -i input -c copy -avoid_negative_ts make_zero output` (or output-side `-i input -ss ... -t ...` for Ogg audio to achieve packet-level precision instead of snapping to coarse Ogg pages).
    - **Multiple segments (concat):** extracts each kept clip via stream copy (`-c copy`) into a temporary directory, generates matching silent frames for any timeline gaps between clips (pure MPEG Layer III silent frames for MP3, `ffmpeg anullsrc` for AAC/Opus/WAV/etc. — original clips are never re-encoded), writes an escaped `ffconcat` list, and runs `ffmpeg -f concat -safe 0 -i concat.txt -i input -map 0 -map_metadata 1 -c copy output` to preserve original metadata.
    - **Split mode (`--split`):** writes one stream-copied file per segment named from its index and sanitized label/clip title, tagging `title` and `track`.
 
 ### Limitations
 
 - **No DSP:** Effects, volume/gain/pan, fades, envelopes, resampling, pitch/speed stretching, and multi-track mixing cannot be performed without re-encoding.
-- **Codec frame granularity:** Lossy codecs cut on packet boundaries (~20-26 ms for Opus/AAC/MP3), so output timestamps may shift slightly from sample-accurate Audacity positions.
-- **Timeline gap silence:** Gaps between clips are preserved as generated silence matching the source codec, sample rate, and channels (original clips stay `-c copy` untouched). Pass `--collapse-gaps` in the CLI — or drag clips together in Audacity — to join clips back-to-back without silence. Note that Ogg Vorbis streams may not concatenate reliably with generated silence due to encoder-specific codebook headers.
+- **Codec frame granularity:** Lossy codecs cut on packet boundaries (~10-26 ms for Vorbis/Opus/AAC/MP3), so output timestamps may shift slightly from sample-accurate Audacity positions.
+- **Timeline gap silence:** Gaps between clips are preserved as generated silence matching the source codec, sample rate, and channels (original clips stay `-c copy` untouched). Pass `--collapse-gaps` in the CLI — or drag clips together in Audacity — to join clips back-to-back without silence. For Ogg Vorbis, timeline gaps are automatically collapsed (joined back-to-back) because generated Vorbis silence has incompatible encoder codebook headers.
 
 ## Development & automatic LOC badges
 

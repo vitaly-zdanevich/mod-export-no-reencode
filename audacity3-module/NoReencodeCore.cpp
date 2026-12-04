@@ -204,6 +204,18 @@ std::vector<Segment> invertSegments(const std::vector<Segment>& segments, double
     return kept;
 }
 
+bool useOutputSideSeek(const MediaProbe& probe) {
+    if (probe.hasRealVideo) {
+        return false;
+    }
+    const std::string codec = toLower(probe.audioCodec);
+    if (codec == "vorbis" || codec == "opus") {
+        return true;
+    }
+    const std::string ext = toLower(fs::path(probe.path).extension().string());
+    return ext == ".ogg" || ext == ".oga" || ext == ".opus";
+}
+
 std::vector<std::string> buildExtractArgs(
     const std::string& ffmpegBin,
     const MediaProbe& probe,
@@ -215,16 +227,34 @@ std::vector<std::string> buildExtractArgs(
     std::vector<std::string> args = {
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
     };
-    if (seg.start > kEndEpsilonSec) {
-        args.push_back("-ss");
-        args.push_back(formatSecondsFixed(seg.start));
+    const bool needStart = seg.start > kEndEpsilonSec;
+    const bool needEnd = !probe.duration.has_value() || seg.end < (*probe.duration - kEndEpsilonSec);
+
+    if (useOutputSideSeek(probe)) {
+        // Output-side -ss / -t for Ogg audio gives packet-level precision
+        // instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
+        args.push_back("-i");
+        args.push_back(probe.path);
+        if (needStart) {
+            args.push_back("-ss");
+            args.push_back(formatSecondsFixed(seg.start));
+        }
+        if (needEnd) {
+            args.push_back("-t");
+            args.push_back(formatSecondsFixed(seg.duration()));
+        }
+    } else {
+        if (needStart) {
+            args.push_back("-ss");
+            args.push_back(formatSecondsFixed(seg.start));
+        }
+        if (needEnd) {
+            args.push_back("-to");
+            args.push_back(formatSecondsFixed(seg.end));
+        }
+        args.push_back("-i");
+        args.push_back(probe.path);
     }
-    if (!probe.duration.has_value() || seg.end < (*probe.duration - kEndEpsilonSec)) {
-        args.push_back("-to");
-        args.push_back(formatSecondsFixed(seg.end));
-    }
-    args.push_back("-i");
-    args.push_back(probe.path);
     appendStreamMapArgs(probe, args);
     if (!isIntermediate) {
         args.push_back("-map_metadata");
@@ -851,12 +881,16 @@ ExportPlan buildExportPlan(
             if (mediaDuration.has_value() && clip.sequenceDuration() > 0.0) {
                 const double diff = std::abs(clip.sequenceDuration() - *mediaDuration);
                 if (diff > kDurationMismatchToleranceSec) {
+                    plan.hasDestructiveEditWarning = true;
                     std::ostringstream oss;
                     oss << std::fixed << std::setprecision(2)
                         << "Clip '" << clip.name << "' sequence duration (" << clip.sequenceDuration()
                         << "s) differs from original media duration (" << *mediaDuration
-                        << "s). Destructive Delete/Cut inside a clip breaks source timestamp mapping; "
-                           "prefer Split + Trim/Delete Clip or Label Tracks.";
+                        << "s). Ordinary destructive Delete/Cut (Delete/Backspace/Ctrl+K) inside a "
+                           "clip erases source timestamp mapping, so stream copy may export the "
+                           "wrong range (e.g. starting from 0:00). Undo and use "
+                           "Edit > Remove Special > Delete and leave gap (Ctrl+Alt+K), drag clip "
+                           "edges inward, or use Labels (Ctrl+B) + Remove Labeled Regions.";
                     plan.warnings.push_back(oss.str());
                 }
             }
@@ -869,8 +903,12 @@ ExportPlan buildExportPlan(
             if (end - start > kMinSegmentSec) {
                 if (prevPlayEnd.has_value()) {
                     const double gap = clip.playStart() - *prevPlayEnd;
-                    if (gap > kGapThresholdSec && preserveGaps && !invert) {
-                        plan.segments.push_back({0.0, gap, "silence", true});
+                    if (gap > kGapThresholdSec && !invert) {
+                        if (preserveGaps) {
+                            plan.segments.push_back({0.0, gap, "silence", true});
+                        } else {
+                            plan.collapsedGaps = true;
+                        }
                     } else if (gap < -0.05) {
                         plan.warnings.push_back("Clips overlap on the timeline.");
                     }

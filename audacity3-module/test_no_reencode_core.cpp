@@ -96,6 +96,7 @@ int main() {
         const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Clips, false);
         CHECK(plan.ok());
         CHECK(!plan.warnings.empty());
+        CHECK(plan.hasDestructiveEditWarning);
     }
 
     // 4b. Timeline gap preserved as silence without warning
@@ -113,6 +114,8 @@ int main() {
             snap, 6.0, no_reencode::ExportMode::Clips, false, true);
         CHECK(plan.ok());
         CHECK(plan.warnings.empty());
+        CHECK(!plan.hasDestructiveEditWarning);
+        CHECK(!plan.collapsedGaps);
         CHECK(plan.segments.size() == 3);
         CHECK(!plan.segments[0].isSilence);
         CHECK(plan.segments[1].isSilence);
@@ -123,6 +126,7 @@ int main() {
             snap, 6.0, no_reencode::ExportMode::Clips, false, false);
         CHECK(collapsed.ok());
         CHECK(collapsed.warnings.empty());
+        CHECK(collapsed.collapsedGaps);
         CHECK(collapsed.segments.size() == 2);
     }
 
@@ -212,10 +216,62 @@ int main() {
             CHECK(std::abs(*sp.duration - 2.0) < 0.15);
         }
 
+        // 7. Real Ogg Vorbis E2E test: packet-accurate single-segment trim + clean concat
+        {
+            const fs::path srcOgg = tmpDir / "src.ogg";
+            bool madeOgg = false;
+            const std::vector<std::vector<std::string>> encCandidates = {
+                {"-c:a", "libvorbis"},
+                {"-c:a", "vorbis", "-strict", "-2"},
+            };
+            for (const auto& enc : encCandidates) {
+                std::vector<std::string> cmd = {
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+                    "-ac", "2",
+                };
+                cmd.insert(cmd.end(), enc.begin(), enc.end());
+                cmd.push_back(srcOgg.string());
+                if (no_reencode::runProcess(cmd).exitCode == 0 && fs::is_regular_file(srcOgg)) {
+                    madeOgg = true;
+                    break;
+                }
+            }
+            if (madeOgg) {
+                const auto oggProbe = no_reencode::probeMedia(srcOgg.string());
+                CHECK(oggProbe.ok());
+                CHECK(oggProbe.audioCodec == "vorbis");
+
+                const fs::path trimmedOgg = tmpDir / "trimmed.ogg";
+                const std::string trimErr = no_reencode::exportConcat(
+                    oggProbe, {{5.0, 12.0, "Middle", false}}, trimmedOgg.string(), {}, false);
+                CHECK(trimErr.empty());
+                const auto trimmedProbe = no_reencode::probeMedia(trimmedOgg.string());
+                CHECK(trimmedProbe.ok());
+                CHECK(trimmedProbe.duration.has_value());
+                // Output-side -ss / -t achieves packet-level precision (~10ms), not ~0.5-1s Ogg page snaps
+                CHECK(std::abs(*trimmedProbe.duration - 7.0) < 0.1);
+
+                const fs::path concatOgg = tmpDir / "concat.ogg";
+                const std::string concatErr = no_reencode::exportConcat(
+                    oggProbe, {{3.0, 7.0, "A", false}, {13.0, 17.0, "B", false}}, concatOgg.string(), {}, false);
+                CHECK(concatErr.empty());
+                const auto concatProbe = no_reencode::probeMedia(concatOgg.string());
+                CHECK(concatProbe.ok());
+                CHECK(concatProbe.duration.has_value());
+                CHECK(std::abs(*concatProbe.duration - 8.0) < 0.15);
+                const auto decRes = no_reencode::runProcess({
+                    "ffmpeg", "-v", "error", "-i", concatOgg.string(), "-f", "null", "-",
+                });
+                CHECK(decRes.exitCode == 0);
+                CHECK(decRes.stderrText.empty());
+            }
+        }
+
         std::error_code ec;
         fs::remove_all(tmpDir, ec);
     }
 
-    std::cout << "All NoReencodeCore C++ unit + real MP3 E2E tests passed!\n";
+    std::cout << "All NoReencodeCore C++ unit + real MP3/Ogg E2E tests passed!\n";
     return 0;
 }

@@ -36,7 +36,7 @@ done
 
 # Auto-detect installed Audacity library dir
 if [[ -z "$AUDACITY_LIB_DIR" ]]; then
-    for cand in /usr/lib64/audacity /usr/lib/audacity /usr/local/lib64/audacity /usr/local/lib/audacity; do
+    for cand in /usr/lib64/audacity /usr/lib/audacity /usr/lib/*-linux-gnu/audacity /usr/local/lib64/audacity /usr/local/lib/audacity; do
         if [[ -f "${cand}/lib-menus.so" ]]; then
             AUDACITY_LIB_DIR="$cand"
             break
@@ -53,8 +53,19 @@ if [[ -z "$AUDACITY_VERSION" ]]; then
     if compgen -G "/var/db/pkg/media-sound/audacity-*" >/dev/null 2>&1; then
         pkg="$(basename "$(ls -d /var/db/pkg/media-sound/audacity-* | head -n 1)")"
         AUDACITY_VERSION="$(echo "$pkg" | sed -E 's/^audacity-([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
-    elif command -v audacity >/dev/null 2>&1; then
-        AUDACITY_VERSION="$(audacity --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    elif command -v dpkg-query >/dev/null 2>&1; then
+        AUDACITY_VERSION="$(dpkg-query -W -f='${Version}\n' audacity 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    elif command -v rpm >/dev/null 2>&1; then
+        AUDACITY_VERSION="$(rpm -q --qf '%{VERSION}\n' audacity 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    elif command -v pacman >/dev/null 2>&1; then
+        AUDACITY_VERSION="$(pacman -Q audacity 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+    fi
+    if [[ -z "$AUDACITY_VERSION" ]] && command -v audacity >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            AUDACITY_VERSION="$(timeout 3 audacity --version </dev/null 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        else
+            AUDACITY_VERSION="$(audacity --version </dev/null 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+        fi
     fi
 fi
 if [[ -z "$AUDACITY_VERSION" ]]; then

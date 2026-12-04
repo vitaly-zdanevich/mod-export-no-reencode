@@ -12,6 +12,7 @@
 
 #include "NoReencodeCore.h"
 
+#include <algorithm>
 #include <cmath>
 #include <dlfcn.h>
 #include <filesystem>
@@ -204,19 +205,42 @@ void showInfo(const std::string& title, const std::string& message, BasicUI::Ico
             .ButtonStyle(BasicUI::Button::Ok));
 }
 
-bool confirmWarnings(const std::string& title, const std::vector<std::string>& warnings) {
+bool confirmWarnings(const std::string& title, const no_reencode::ExportPlan& plan) {
     std::ostringstream oss;
     oss << "Stream copy (-c copy) warnings:\n\n";
-    for (const auto& w : warnings) {
+    for (const auto& w : plan.warnings) {
         oss << "- " << w << "\n";
     }
+    if (plan.hasDestructiveEditWarning && !plan.segments.empty()) {
+        oss << "\nPlanned source range(s) that would be copied:\n";
+        constexpr size_t kMaxPreview = 8;
+        const size_t shown = std::min(plan.segments.size(), kMaxPreview);
+        for (size_t i = 0; i < shown; ++i) {
+            const auto& seg = plan.segments[i];
+            if (seg.isSilence) {
+                oss << "  " << (i + 1) << ". [silence] ("
+                    << no_reencode::formatTime(seg.duration()) << ")\n";
+            } else {
+                oss << "  " << (i + 1) << ". ["
+                    << no_reencode::formatTime(seg.start) << " .. "
+                    << no_reencode::formatTime(seg.end) << "] ("
+                    << no_reencode::formatTime(seg.duration()) << ")\n";
+            }
+        }
+        if (plan.segments.size() > kMaxPreview) {
+            oss << "  ... (+" << (plan.segments.size() - kMaxPreview) << " more)\n";
+        }
+    }
     oss << "\nContinue export without re-encoding anyway?";
-    const auto res = BasicUI::ShowMessageBox(
-        verbatim(oss.str()),
-        BasicUI::MessageBoxOptions{}
-            .Caption(verbatim(title))
-            .IconStyle(BasicUI::Icon::Warning)
-            .ButtonStyle(BasicUI::Button::YesNo));
+
+    auto options = BasicUI::MessageBoxOptions{}
+                       .Caption(verbatim(title))
+                       .IconStyle(BasicUI::Icon::Warning)
+                       .ButtonStyle(BasicUI::Button::YesNo);
+    if (plan.hasDestructiveEditWarning) {
+        options = std::move(options).DefaultIsNo();
+    }
+    const auto res = BasicUI::ShowMessageBox(verbatim(oss.str()), std::move(options));
     return res == BasicUI::MessageBoxResult::Yes;
 }
 
@@ -287,19 +311,27 @@ void runExportNoReencode(
         return;
     }
 
-    // 3. Build & validate export plan (preserve timeline gaps as silence in single-file audio export)
-    const bool preserveGaps = !split && !probe.hasRealVideo;
+    // 3. Build & validate export plan (preserve timeline gaps as silence in single-file audio export,
+    // except Ogg Vorbis where generated silence cannot reliably concat with copied Vorbis codebooks)
+    const bool isVorbis = (probe.audioCodec == "vorbis");
+    const bool preserveGaps = !split && !probe.hasRealVideo && !isVorbis;
     auto plan = no_reencode::buildExportPlan(snap, probe.duration, mode, invert, preserveGaps);
     if (!plan.ok()) {
         showInfo(kTitle, plan.error, BasicUI::Icon::Error);
         return;
+    }
+    if (isVorbis && plan.collapsedGaps) {
+        plan.warnings.push_back(
+            "Ogg Vorbis clips cannot reliably concatenate with generated silence due to "
+            "encoder-specific codebook headers; timeline gaps will be collapsed "
+            "(clips joined back-to-back).");
     }
     if (probe.hasAttachedPic) {
         plan.warnings.push_back(
             "Input contains embedded cover art (attached_pic); mapping audio only (-map 0:a) "
             "for reliable stream-copy muxing.");
     }
-    if (!plan.warnings.empty() && !confirmWarnings(kTitle, plan.warnings)) {
+    if (!plan.warnings.empty() && !confirmWarnings(kTitle, plan)) {
         return;
     }
 

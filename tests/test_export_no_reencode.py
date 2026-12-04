@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import shutil
 import sqlite3
 import struct
@@ -24,8 +25,8 @@ from mod_export_no_reencode.aup import (
     load_project,
 )
 from mod_export_no_reencode.cli import main
-from mod_export_no_reencode.ffmpeg import probe_media
-from mod_export_no_reencode.planner import PlanningError, build_export_plan
+from mod_export_no_reencode.ffmpeg import MediaInfo, StreamInfo, _build_extract_cmd, probe_media
+from mod_export_no_reencode.planner import PlanningError, Segment, build_export_plan
 
 
 def _write_aup3(
@@ -337,7 +338,37 @@ class ProjectAndPlannerTests(unittest.TestCase):
             _write_aup3(aup3, proj)
             info = load_project(aup3)
             plan = build_export_plan(info, media_duration=10.0, mode="clips")
+            self.assertTrue(plan.has_destructive_edit_warning)
             self.assertTrue(any("destructive Delete/Cut" in w for w in plan.warnings))
+            self.assertTrue(any("Delete and leave gap" in w for w in plan.warnings))
+
+    def test_extract_cmd_places_seek_after_input_for_ogg_audio(self) -> None:
+        seg = Segment(start=10.0, end=15.0)
+        ogg_info = MediaInfo(
+            path=Path("/tmp/audio.ogg"),
+            duration=30.0,
+            format_name="ogg",
+            streams=[StreamInfo(index=0, codec_type="audio", codec_name="vorbis")],
+        )
+        ogg_cmd = _build_extract_cmd(
+            "ffmpeg", ogg_info, seg, Path("/tmp/out.ogg"), stream_selection="auto", overwrite=True
+        )
+        self.assertLess(ogg_cmd.index("-i"), ogg_cmd.index("-ss"))
+        self.assertIn("-t", ogg_cmd)
+        self.assertLess(ogg_cmd.index("-i"), ogg_cmd.index("-t"))
+        self.assertEqual(ogg_cmd[ogg_cmd.index("-t") + 1], "5.000000")
+
+        mp3_info = MediaInfo(
+            path=Path("/tmp/audio.mp3"),
+            duration=30.0,
+            format_name="mp3",
+            streams=[StreamInfo(index=0, codec_type="audio", codec_name="mp3")],
+        )
+        mp3_cmd = _build_extract_cmd(
+            "ffmpeg", mp3_info, seg, Path("/tmp/out.mp3"), stream_selection="auto", overwrite=True
+        )
+        self.assertLess(mp3_cmd.index("-ss"), mp3_cmd.index("-i"))
+        self.assertLess(mp3_cmd.index("-to"), mp3_cmd.index("-i"))
 
     def test_labels_txt_regions_invert_and_points(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -635,6 +666,152 @@ class EndToEndFFmpegTests(unittest.TestCase):
                 )
                 samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
                 self.assertEqual(max(abs(s) for s in samples), 0)
+
+    def test_e2e_ogg_vorbis_packet_accurate_trim_and_gap_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "tones.ogg"
+
+            # 24s stereo Ogg Vorbis: 0-8s 220Hz, 8-16s 440Hz, 16-24s 880Hz
+            created = False
+            for enc_args in (["-c:a", "libvorbis"], ["-c:a", "vorbis", "-strict", "-2"]):
+                res = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=220:duration=8",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=8",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=880:duration=8",
+                        "-filter_complex",
+                        "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]",
+                        "-map",
+                        "[a]",
+                        "-ac",
+                        "2",
+                        *enc_args,
+                        str(src),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode == 0 and src.exists():
+                    created = True
+                    break
+            if not created:
+                self.skipTest("No Vorbis encoder available in FFmpeg")
+
+            src_info = probe_media(src)
+            assert src_info.duration is not None
+            self.assertEqual(src_info.audio_streams[0].codec_name, "vorbis")
+            rate = float(src_info.audio_streams[0].sample_rate or 44100)
+            total_samples = round(src_info.duration * rate)
+
+            # 1. Single-segment front + end trim: keep [8..16] (440Hz middle)
+            trimmed_proj = BinXmlNode(
+                "project",
+                {"rate": rate, "audacityversion": "3.7.7"},
+                children=_make_wavetrack_nodes(
+                    name="tones",
+                    rate=rate,
+                    clips=[
+                        _make_clip_node(
+                            name="tones",
+                            offset=0.0,
+                            trim_left=8.0,
+                            trim_right=src_info.duration - 16.0,
+                            num_samples=total_samples,
+                        )
+                    ],
+                    stereo=True,
+                ),
+            )
+            aup3_trim = root / "trim.aup3"
+            _write_aup3(aup3_trim, trimmed_proj)
+            out_trim = root / "trimmed.ogg"
+            rc = main([str(aup3_trim), str(src), "-o", str(out_trim), "--strict"])
+            self.assertEqual(rc, 0)
+            trim_info = probe_media(out_trim)
+            assert trim_info.duration is not None
+            # Output-side -ss/-t avoids ~0.5-1s Ogg page boundary snaps
+            self.assertAlmostEqual(trim_info.duration, 8.0, delta=0.1)
+
+            # Verify decoded start is ~440Hz (not 220Hz from the trimmed intro)
+            pcm = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(out_trim),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-f",
+                    "s16le",
+                    "-",
+                ]
+            )
+            samples = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+            first_half_sec = samples[4410 : 4410 + 22050]
+            zc_hz = sum(1 for a, b in itertools.pairwise(first_half_sec) if a <= 0 < b) * 2
+            self.assertGreater(zc_hz, 380)
+            self.assertLess(zc_hz, 500)
+
+            # 2. Two clips with a timeline gap: Vorbis auto-collapses gaps cleanly
+            gap_proj = BinXmlNode(
+                "project",
+                {"rate": rate, "audacityversion": "3.7.7"},
+                children=_make_wavetrack_nodes(
+                    name="tones",
+                    rate=rate,
+                    clips=[
+                        _make_clip_node(
+                            name="Part 1",
+                            offset=0.0,
+                            trim_left=2.0,
+                            trim_right=src_info.duration - 6.0,
+                            num_samples=total_samples,
+                        ),
+                        _make_clip_node(
+                            name="Part 2",
+                            offset=0.0,
+                            trim_left=18.0,
+                            trim_right=src_info.duration - 22.0,
+                            num_samples=total_samples,
+                        ),
+                    ],
+                    stereo=True,
+                ),
+            )
+            aup3_gap = root / "vorbis_gap.aup3"
+            _write_aup3(aup3_gap, gap_proj)
+            out_gap = root / "vorbis_gap.ogg"
+            rc_gap = main([str(aup3_gap), str(src), "-o", str(out_gap)])
+            self.assertEqual(rc_gap, 0)
+            gap_info = probe_media(out_gap)
+            assert gap_info.duration is not None
+            # 4s + 4s = 8s (gap collapsed cleanly instead of generating incompatible Vorbis silence)
+            self.assertAlmostEqual(gap_info.duration, 8.0, delta=0.15)
+            dec = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(out_gap), "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dec.returncode, 0)
+            self.assertEqual(dec.stderr.strip(), "")
 
 
 if __name__ == "__main__":

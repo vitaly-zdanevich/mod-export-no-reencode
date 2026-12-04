@@ -34,6 +34,8 @@ class ExportPlan:
     segments: list[Segment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     source_description: str = ""
+    has_destructive_edit_warning: bool = False
+    collapsed_gaps: bool = False
 
     @property
     def total_duration(self) -> float:
@@ -193,6 +195,8 @@ def _plan_from_clips(
     sorted_clips = sorted(track.clips, key=lambda c: (c.play_start, c.play_end))
     segments: list[Segment] = []
     prev_play_end: float | None = None
+    has_destructive_edit_warning = False
+    collapsed_gaps = False
 
     for idx, clip in enumerate(sorted_clips):
         if clip.cent_shift != 0 or abs(clip.stretch_ratio - 1.0) > 1e-4:
@@ -210,13 +214,15 @@ def _plan_from_clips(
         if media_duration is not None and clip.has_sequence_info and clip.sequence_duration > 0:
             diff = abs(clip.sequence_duration - media_duration)
             if diff > DURATION_MISMATCH_TOLERANCE_SEC:
+                has_destructive_edit_warning = True
                 warnings.append(
                     f"Clip {idx + 1} ({clip.name!r}) underlying sequence duration "
                     f"({clip.sequence_duration:.3f}s) differs from input media duration "
-                    f"({media_duration:.3f}s) by {diff:.3f}s. This usually means destructive "
-                    "Delete/Cut was used inside the clip (breaking source timestamp mapping) "
-                    "or the wrong input media file was supplied. Prefer Split + Trim/Delete Clip, "
-                    "or use --mode labels."
+                    f"({media_duration:.3f}s) by {diff:.3f}s. Ordinary destructive Delete/Cut "
+                    "(Delete/Backspace/Ctrl+K) inside a clip erases source timestamp mapping, "
+                    "so stream copy may export the wrong range (e.g. starting from 0:00). "
+                    "Undo and use Edit > Remove Special > Delete and leave gap (Ctrl+Alt+K), "
+                    "drag clip edges inward, or use Labels (Ctrl+B) with --mode labels."
                 )
 
         start = clip.source_start
@@ -226,16 +232,19 @@ def _plan_from_clips(
         if end - start > MIN_SEGMENT_SEC:
             if prev_play_end is not None:
                 gap = clip.play_start - prev_play_end
-                if gap > GAP_THRESHOLD_SEC and preserve_gaps and not invert:
-                    segments.append(
-                        Segment(
-                            start=0.0,
-                            end=gap,
-                            label="silence",
-                            timeline_start=prev_play_end,
-                            is_silence=True,
+                if gap > GAP_THRESHOLD_SEC and not invert:
+                    if preserve_gaps:
+                        segments.append(
+                            Segment(
+                                start=0.0,
+                                end=gap,
+                                label="silence",
+                                timeline_start=prev_play_end,
+                                is_silence=True,
+                            )
                         )
-                    )
+                    else:
+                        collapsed_gaps = True
                 elif gap < -0.05:
                     warnings.append(
                         f"Clips {idx} and {idx + 1} overlap by {-gap:.3f}s on the timeline."
@@ -261,6 +270,8 @@ def _plan_from_clips(
         segments=segments,
         warnings=warnings,
         source_description=f"wave track {track.index} ({track.name!r}, {len(track.clips)} clip(s))",
+        has_destructive_edit_warning=has_destructive_edit_warning,
+        collapsed_gaps=collapsed_gaps,
     )
 
 
