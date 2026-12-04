@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mod-export-no-reencode"
-version = "0.1.1"
+version = "0.2.0"
 description = "Export cuts and splits from Audacity projects (.aup3/.aup4/.aup), label files, or live Audacity 3 via FFmpeg -c copy without re-encoding."
 readme = "README.md"
 license = "MIT"
