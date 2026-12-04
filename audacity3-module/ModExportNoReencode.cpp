@@ -16,6 +16,7 @@
 #include <cmath>
 #include <dlfcn.h>
 #include <filesystem>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -166,13 +167,24 @@ no_reencode::ProjectSnapshot captureProjectSnapshot(AudacityProject& project) {
                     cd.stretchRatio = clip->GetStretchRatio();
 
                     const auto& env = clip->GetEnvelope();
+                    cd.envelopeDefault = env.GetDefaultValue();
+                    if (std::abs(cd.envelopeDefault - 1.0) > 1e-6) {
+                        cd.hasNonUnityEnvelope = true;
+                    }
                     const size_t nPts = env.GetNumberOfPoints();
+                    cd.envelopePoints.reserve(nPts);
                     for (size_t k = 0; k < nPts; ++k) {
-                        if (std::abs(env[static_cast<int>(k)].GetVal() - 1.0) > 1e-6) {
+                        const double ptT = env[static_cast<int>(k)].GetT();
+                        const double ptVal = env[static_cast<int>(k)].GetVal();
+                        cd.envelopePoints.emplace_back(ptT, ptVal);
+                        if (std::abs(ptVal - 1.0) > 1e-6) {
                             cd.hasNonUnityEnvelope = true;
-                            break;
                         }
                     }
+                    std::sort(
+                        cd.envelopePoints.begin(),
+                        cd.envelopePoints.end(),
+                        [](const auto& a, const auto& b) { return a.first < b.first; });
                     td.clips.push_back(std::move(cd));
                 }
                 snap.waveTracks.push_back(std::move(td));
@@ -272,7 +284,8 @@ void runExportNoReencode(
     const CommandContext& context,
     no_reencode::ExportMode mode,
     bool invert,
-    bool split) {
+    bool split,
+    bool includeChapters = false) {
     auto& project = context.project;
     const std::string kTitle = "Export Without Re-encoding (FFmpeg -c copy)";
     const auto snap = captureProjectSnapshot(project);
@@ -315,11 +328,20 @@ void runExportNoReencode(
     // except Ogg Vorbis where generated silence cannot reliably concat with copied Vorbis codebooks)
     const bool isVorbis = (probe.audioCodec == "vorbis");
     const bool preserveGaps = !split && !probe.hasRealVideo && !isVorbis;
-    auto plan = no_reencode::buildExportPlan(snap, probe.duration, mode, invert, preserveGaps);
+    auto plan = no_reencode::buildExportPlan(
+        snap,
+        probe.duration,
+        mode,
+        invert,
+        preserveGaps,
+        probe.audioCodec,
+        includeChapters && !split);
     if (!plan.ok()) {
         showInfo(kTitle, plan.error, BasicUI::Icon::Error);
         return;
     }
+    const double gainDb =
+        (std::abs(plan.trackGain - 1.0) > 1e-4) ? no_reencode::linearGainToDb(plan.trackGain) : 0.0;
     if (isVorbis && plan.collapsedGaps) {
         plan.warnings.push_back(
             "Ogg Vorbis clips cannot reliably concatenate with generated silence due to "
@@ -355,8 +377,8 @@ void runExportNoReencode(
             return;
         }
         const auto updatedTags = readProjectTags(project);
-        const auto [written, err] =
-            no_reencode::exportSplit(probe, plan.segments, outDir, updatedTags, true, "ffmpeg", true);
+        const auto [written, err] = no_reencode::exportSplit(
+            probe, plan.segments, outDir, updatedTags, true, "ffmpeg", true, gainDb);
         if (!err.empty()) {
             showInfo(kTitle, err, BasicUI::Icon::Error);
             return;
@@ -390,8 +412,8 @@ void runExportNoReencode(
     }
     const auto updatedTags = readProjectTags(project);
 
-    const std::string err =
-        no_reencode::exportConcat(probe, plan.segments, outFile, updatedTags, true, "ffmpeg", true);
+    const std::string err = no_reencode::exportConcat(
+        probe, plan.segments, outFile, updatedTags, true, "ffmpeg", true, plan.chapters, gainDb);
     if (!err.empty()) {
         showInfo(kTitle, err, BasicUI::Icon::Error);
         return;
@@ -417,19 +439,40 @@ void runExportNoReencode(
     }
     msg << " (" << plan.sourceDescription << ")\n"
         << "Duration: ~" << no_reencode::formatTime(plan.totalDuration());
+    if (!plan.chapters.empty()) {
+        msg << "\nChapters: " << plan.chapters.size() << " embedded";
+    }
+    if (std::abs(gainDb) > 0.01 || plan.hasEnvelopeGain) {
+        msg << "\nLossless gain: " << std::fixed << std::setprecision(2)
+            << (gainDb >= 0.0 ? "+" : "") << gainDb << " dB";
+        if (plan.hasEnvelopeGain) {
+            msg << " + clip envelope";
+        }
+        if (probe.audioCodec == "opus") {
+            msg << " (OpusHead output_gain)";
+        } else if (probe.audioCodec == "mp3") {
+            msg << " (MP3 global_gain, 1.5 dB steps)";
+        } else {
+            msg << " (REPLAYGAIN_TRACK_GAIN tag)";
+        }
+    }
     showInfo(kTitle, msg.str(), BasicUI::Icon::Information);
 }
 
 void OnExportNoReencodeAuto(const CommandContext& context) {
-    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, false);
+    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, false, false);
 }
 
 void OnExportNoReencodeRemoveLabels(const CommandContext& context) {
-    runExportNoReencode(context, no_reencode::ExportMode::Labels, true, false);
+    runExportNoReencode(context, no_reencode::ExportMode::Labels, true, false, false);
 }
 
 void OnExportNoReencodeSplit(const CommandContext& context) {
-    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, true);
+    runExportNoReencode(context, no_reencode::ExportMode::Auto, false, true, false);
+}
+
+void OnExportNoReencodeChapters(const CommandContext& context) {
+    runExportNoReencode(context, no_reencode::ExportMode::Clips, false, false, true);
 }
 
 void RegisterMenuItems() {
@@ -452,6 +495,11 @@ void RegisterMenuItems() {
                 wxT("ExportNoReencodeSplit"),
                 XXO("Export Without Re-encoding — &Split to Files..."),
                 OnExportNoReencodeSplit,
+                AlwaysEnabledFlag),
+            Command(
+                wxT("ExportNoReencodeChapters"),
+                XXO("Export Without Re-encoding — Embed Labels as &Chapters..."),
+                OnExportNoReencodeChapters,
                 AlwaysEnabledFlag)),
         Placement{wxT("File/Import-Export"), {OrderingHint::After, wxT("Export")}}};
 }

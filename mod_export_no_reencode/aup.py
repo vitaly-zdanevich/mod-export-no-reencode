@@ -511,6 +511,7 @@ def _extract_project_tree(
                                 _as_float(pt.attrs.get("val"), 1.0),
                             )
                         )
+                    env_points.sort(key=lambda item: item[0])
 
                 clips.append(
                     WaveClipInfo(

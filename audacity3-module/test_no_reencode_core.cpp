@@ -8,6 +8,37 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+
+no_reencode::ClipData mkClip(
+    std::string name,
+    double offset,
+    double trimLeft,
+    double trimRight,
+    int64_t numSamples,
+    double sampleRate) {
+    no_reencode::ClipData c;
+    c.name = std::move(name);
+    c.offset = offset;
+    c.trimLeft = trimLeft;
+    c.trimRight = trimRight;
+    c.numSamples = numSamples;
+    c.sampleRate = sampleRate;
+    return c;
+}
+
+no_reencode::Segment mkSeg(double start, double end, std::string label, bool isSilence = false) {
+    no_reencode::Segment s;
+    s.start = start;
+    s.end = end;
+    s.label = std::move(label);
+    s.isSilence = isSilence;
+    s.timelineStart = start;
+    return s;
+}
+
+} // namespace
+
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
         if (!(cond)) {                                                                   \
@@ -39,7 +70,7 @@ int main() {
         no_reencode::TrackData td;
         td.name = "Renamed Track";
         td.rate = 44100.0;
-        td.clips.push_back({"Renamed Clip", 0.0, 0.0, 0.0, 264600, 44100.0});
+        td.clips.push_back(mkClip("Renamed Clip", 0.0, 0.0, 0.0, 264600, 44100.0));
         snap.waveTracks.push_back(td);
 
         const auto found = no_reencode::discoverMediaFile(snap);
@@ -55,7 +86,7 @@ int main() {
         no_reencode::TrackData td;
         td.name = "audio";
         td.rate = 44100.0;
-        td.clips.push_back({"audio", 0.0, 0.0, 0.0, 264600, 44100.0});
+        td.clips.push_back(mkClip("audio", 0.0, 0.0, 0.0, 264600, 44100.0));
         snap.waveTracks.push_back(td);
 
         const auto found = no_reencode::discoverMediaFile(snap);
@@ -71,8 +102,8 @@ int main() {
         td.name = "audio";
         td.rate = 44100.0;
         // Keep [0..2] and [4..6] via trimLeft/trimRight
-        td.clips.push_back({"Part 2", -2.0, 4.0, 0.0, 264600, 44100.0});
-        td.clips.push_back({"Part 1", 0.0, 0.0, 4.0, 264600, 44100.0});
+        td.clips.push_back(mkClip("Part 2", -2.0, 4.0, 0.0, 264600, 44100.0));
+        td.clips.push_back(mkClip("Part 1", 0.0, 0.0, 4.0, 264600, 44100.0));
         snap.waveTracks.push_back(td);
 
         const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Clips, false);
@@ -90,7 +121,7 @@ int main() {
         td.name = "audio";
         td.rate = 44100.0;
         // Destructive cut shortened sequence to 4.0s vs 6.0s source
-        td.clips.push_back({"Cut", 0.0, 0.0, 0.0, 176400, 44100.0});
+        td.clips.push_back(mkClip("Cut", 0.0, 0.0, 0.0, 176400, 44100.0));
         snap.waveTracks.push_back(td);
 
         const auto plan = no_reencode::buildExportPlan(snap, 6.0, no_reencode::ExportMode::Clips, false);
@@ -106,8 +137,8 @@ int main() {
         td.name = "audio";
         td.rate = 44100.0;
         // Clip 1 plays [0..2], Clip 2 plays [4..6] -> 2.0s timeline gap
-        td.clips.push_back({"Part 1", 0.0, 0.0, 4.0, 264600, 44100.0});
-        td.clips.push_back({"Part 2", 0.0, 4.0, 0.0, 264600, 44100.0});
+        td.clips.push_back(mkClip("Part 1", 0.0, 0.0, 4.0, 264600, 44100.0));
+        td.clips.push_back(mkClip("Part 2", 0.0, 4.0, 0.0, 264600, 44100.0));
         snap.waveTracks.push_back(td);
 
         const auto plan = no_reencode::buildExportPlan(
@@ -167,8 +198,8 @@ int main() {
 
         const fs::path outConcat = tmpDir / "out.mp3";
         const std::vector<no_reencode::Segment> segs = {
-            {0.0, 2.0, "Part 1", false},
-            {4.0, 6.0, "Part 2", false},
+            mkSeg(0.0, 2.0, "Part 1"),
+            mkSeg(4.0, 6.0, "Part 2"),
         };
         const std::string err = no_reencode::exportConcat(
             probe, segs, outConcat.string(), {{"TITLE", "C++ No Re-encode"}}, true);
@@ -182,9 +213,9 @@ int main() {
         // Real MP3 concat WITH 2.0s silence gap between clips + replaceMetadata
         const fs::path outWithGap = tmpDir / "out_gap.mp3";
         const std::vector<no_reencode::Segment> gapSegs = {
-            {0.0, 2.0, "Part 1", false},
-            {0.0, 2.0, "silence", true},
-            {4.0, 6.0, "Part 2", false},
+            mkSeg(0.0, 2.0, "Part 1"),
+            mkSeg(0.0, 2.0, "silence", true),
+            mkSeg(4.0, 6.0, "Part 2"),
         };
         const std::string gapErr = no_reencode::exportConcat(
             probe, gapSegs, outWithGap.string(), {{"TITLE", "C++ Gap Silence"}}, true, "ffmpeg", true);
@@ -244,7 +275,7 @@ int main() {
 
                 const fs::path trimmedOgg = tmpDir / "trimmed.ogg";
                 const std::string trimErr = no_reencode::exportConcat(
-                    oggProbe, {{5.0, 12.0, "Middle", false}}, trimmedOgg.string(), {}, false);
+                    oggProbe, {mkSeg(5.0, 12.0, "Middle")}, trimmedOgg.string(), {}, false);
                 CHECK(trimErr.empty());
                 const auto trimmedProbe = no_reencode::probeMedia(trimmedOgg.string());
                 CHECK(trimmedProbe.ok());
@@ -254,7 +285,7 @@ int main() {
 
                 const fs::path concatOgg = tmpDir / "concat.ogg";
                 const std::string concatErr = no_reencode::exportConcat(
-                    oggProbe, {{3.0, 7.0, "A", false}, {13.0, 17.0, "B", false}}, concatOgg.string(), {}, false);
+                    oggProbe, {mkSeg(3.0, 7.0, "A"), mkSeg(13.0, 17.0, "B")}, concatOgg.string(), {}, false);
                 CHECK(concatErr.empty());
                 const auto concatProbe = no_reencode::probeMedia(concatOgg.string());
                 CHECK(concatProbe.ok());
@@ -268,10 +299,147 @@ int main() {
             }
         }
 
+        // 8. Lossless MP3 global_gain + envelope fade-in + chapters E2E
+        {
+            auto measureMeanDb = [](const std::string& path, double ss, double dur) -> double {
+                const auto r = no_reencode::runProcess({
+                    "ffmpeg", "-hide_banner", "-v", "info",
+                    "-i", path, "-ss", std::to_string(ss), "-t", std::to_string(dur),
+                    "-af", "volumedetect", "-f", "null", "-",
+                });
+                const size_t pos = r.stderrText.find("mean_volume:");
+                if (pos == std::string::npos) {
+                    return -999.0;
+                }
+                return std::stod(r.stderrText.substr(pos + 12));
+            };
+
+            const double origDb = measureMeanDb(fixtureMp3.string(), 0.2, 1.5);
+            CHECK(origDb > -40.0);
+
+            // Constant -6 dB via MP3 global_gain
+            const fs::path mp3Quiet = tmpDir / "quiet.mp3";
+            const std::string qErr = no_reencode::exportConcat(
+                probe, {mkSeg(0.0, 6.0, "All")}, mp3Quiet.string(), {}, false, "ffmpeg", false, {}, -6.0);
+            CHECK(qErr.empty());
+            const double quietDb = measureMeanDb(mp3Quiet.string(), 0.2, 1.5);
+            CHECK(std::abs((quietDb - origDb) - (-6.02)) < 0.4);
+
+            // Fade-in envelope on MP3 clip + chapters mapped across cut clips
+            no_reencode::ProjectSnapshot snap;
+            no_reencode::TrackData td;
+            td.name = "audio";
+            td.rate = 44100.0;
+            td.gain = 1.0;
+            no_reencode::ClipData c1;
+            c1.name = "Part 1";
+            c1.offset = 0.0;
+            c1.trimLeft = 0.0;
+            c1.trimRight = 4.0;
+            c1.numSamples = 264600;
+            c1.sampleRate = 44100.0;
+            c1.hasNonUnityEnvelope = true;
+            c1.envelopePoints = {{0.0, 0.125}, {2.0, 1.0}};
+            no_reencode::ClipData c2;
+            c2.name = "Part 2";
+            c2.offset = 0.0;
+            c2.trimLeft = 4.0;
+            c2.trimRight = 0.0;
+            c2.numSamples = 264600;
+            c2.sampleRate = 44100.0;
+            td.clips.push_back(c1);
+            td.clips.push_back(c2);
+            snap.waveTracks.push_back(td);
+
+            no_reencode::LabelTrackData lt;
+            lt.name = "Chapters";
+            lt.labels = {{0.0, 0.0, "Intro"}, {4.0, 4.0, "Outro"}};
+            snap.labelTracks.push_back(lt);
+
+            const auto plan = no_reencode::buildExportPlan(
+                snap, 6.0, no_reencode::ExportMode::Clips, false, false, "mp3", true);
+            CHECK(plan.ok());
+            CHECK(plan.warnings.empty());
+            CHECK(plan.hasEnvelopeGain);
+            CHECK(plan.chapters.size() == 2);
+            CHECK(std::abs(plan.chapters[0].start - 0.0) < 1e-3);
+            CHECK(std::abs(plan.chapters[1].start - 2.0) < 1e-3);
+            CHECK(plan.chapters[1].title == "Outro");
+
+            const fs::path mp3EnvCh = tmpDir / "env_chapters.mp3";
+            const std::string ecErr = no_reencode::exportConcat(
+                probe, plan.segments, mp3EnvCh.string(), {}, false, "ffmpeg", false, plan.chapters, 0.0);
+            CHECK(ecErr.empty());
+            const double earlyDb = measureMeanDb(mp3EnvCh.string(), 0.1, 0.4);
+            const double lateDb = measureMeanDb(mp3EnvCh.string(), 1.5, 0.4);
+            CHECK(earlyDb < lateDb - 5.0);
+
+            const auto chRes = no_reencode::runProcess({
+                "ffprobe", "-v", "error", "-show_chapters", "-of", "default=noprint_wrappers=1",
+                mp3EnvCh.string(),
+            });
+            CHECK(chRes.exitCode == 0);
+            CHECK(chRes.stdoutText.find("TAG:title=Intro") != std::string::npos);
+            CHECK(chRes.stdoutText.find("TAG:title=Outro") != std::string::npos);
+
+            // 9. OpusHead output_gain E2E
+            const fs::path srcOpus = tmpDir / "src.opus";
+            bool madeOpus = false;
+            for (const auto& enc : std::vector<std::vector<std::string>>{
+                     {"-c:a", "libopus"}, {"-c:a", "opus", "-strict", "-2"}}) {
+                std::vector<std::string> cmd = {
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                    "-af", "volume=-12dB",
+                };
+                cmd.insert(cmd.end(), enc.begin(), enc.end());
+                cmd.push_back(srcOpus.string());
+                if (no_reencode::runProcess(cmd).exitCode == 0 && fs::is_regular_file(srcOpus)) {
+                    madeOpus = true;
+                    break;
+                }
+            }
+            if (madeOpus) {
+                const auto opusProbe = no_reencode::probeMedia(srcOpus.string());
+                CHECK(opusProbe.ok());
+                CHECK(opusProbe.audioCodec == "opus");
+                const double opusOrig = measureMeanDb(srcOpus.string(), 0.4, 3.0);
+                const fs::path opusQuiet = tmpDir / "quiet.opus";
+                const std::string opErr = no_reencode::exportConcat(
+                    opusProbe, {mkSeg(0.0, *opusProbe.duration, "All")},
+                    opusQuiet.string(), {}, false, "ffmpeg", false, {}, -6.0);
+                CHECK(opErr.empty());
+                const double opusAfter = measureMeanDb(opusQuiet.string(), 0.4, 3.0);
+                CHECK(std::abs((opusAfter - opusOrig) - (-6.0)) < 0.3);
+            }
+
+            // 10. ReplayGain tag stacking on M4A
+            const fs::path srcM4a = tmpDir / "src_rg.m4a";
+            if (no_reencode::runProcess({
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                    "-movflags", "use_metadata_tags",
+                    "-metadata", "REPLAYGAIN_TRACK_GAIN=-2.00 dB",
+                    "-c:a", "aac", srcM4a.string(),
+                }).exitCode == 0) {
+                const auto m4aProbe = no_reencode::probeMedia(srcM4a.string());
+                CHECK(m4aProbe.ok());
+                CHECK(std::abs(no_reencode::parseReplayGainDb(m4aProbe.existingTags) - (-2.0)) < 1e-3);
+                const fs::path outM4a = tmpDir / "out_rg.m4a";
+                const std::string rgErr = no_reencode::exportConcat(
+                    m4aProbe, {mkSeg(0.0, *m4aProbe.duration, "All")},
+                    outM4a.string(), {}, false, "ffmpeg", false, {}, -3.5);
+                CHECK(rgErr.empty());
+                const auto outM4aProbe = no_reencode::probeMedia(outM4a.string());
+                CHECK(outM4aProbe.ok());
+                CHECK(std::abs(no_reencode::parseReplayGainDb(outM4aProbe.existingTags) - (-5.5)) < 1e-2);
+            }
+        }
+
         std::error_code ec;
         fs::remove_all(tmpDir, ec);
     }
 
-    std::cout << "All NoReencodeCore C++ unit + real MP3/Ogg E2E tests passed!\n";
+    std::cout << "All NoReencodeCore C++ unit + real MP3/Ogg/Opus/M4A E2E tests passed!\n";
     return 0;
 }

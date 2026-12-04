@@ -117,6 +117,9 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 | `--collapse-gaps` | Join clips back-to-back instead of preserving timeline gaps as silence |
 | `--autosave` | Read the `.aup3`/`.aup4` `autosave` table instead of `project` |
 | `--apply-project-tags` | Overlay Audacity `<tags>` onto output metadata |
+| `--chapters` | Embed labels from a Label Track (or `labels.txt`) as native chapters (MP3/M4A/Opus/Ogg/FLAC) |
+| `--gain-db <dB>` | Additional lossless gain in dB (Opus `output_gain`, MP3 1.5 dB `global_gain`, or ReplayGain tag) |
+| `--no-gain` | Ignore Audacity track volume and clip envelopes during export |
 | `--audio-only` / `--all-streams` | Control FFmpeg `-map` stream selection |
 | `--inspect` | Print parsed tracks, clips, labels, tags, and auto-detected media and exit |
 | `--dry-run` | Print cut plan and FFmpeg commands without running FFmpeg |
@@ -128,9 +131,10 @@ Audacity's `.aup3`/`.aup` XML does not store the imported file path, but Audacit
 
 `audacity3-module/` builds a **Linux-only** native C++ module (`mod-export-no-reencode.so`) that adds a real **File > Export Without Re-encoding** submenu directly below **File > Export Audio...** inside Audacity 3:
 
-- **Export Without Re-encoding (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, opens Audacity's native **Edit Metadata Tags** dialog, preserves timeline gaps as silence, and runs `ffmpeg -c copy`.
+- **Export Without Re-encoding (FFmpeg -c copy)...** — reads live in-memory `WaveClip` trims/splits/reordering (or `LabelTrack`s) with **no `.aup3` save and no labels required**, automatically detects the original imported file from Audacity's in-memory `UndoManager` (`Imported '<path>'`), `RecentFiles`, and `GetInitialImportPath()`, opens Audacity's native **Edit Metadata Tags** dialog, preserves timeline gaps as silence, applies lossless volume (Opus `output_gain`, MP3 `global_gain` + clip envelopes, or ReplayGain tags), and runs `ffmpeg -c copy`.
 - **Export Without Re-encoding — Remove Labeled Regions...** — cuts out labeled regions without re-encoding.
 - **Export Without Re-encoding — Split to Files...** — exports each clip/label segment to a separate stream-copied file.
+- **Export Without Re-encoding — Embed Labels as Chapters...** — exports audio clips without re-encoding and embeds your Label Track as native chapter markers (MP4/M4A/M4B chapters, ID3v2 `CHAP` for MP3, Vorbis Comment `CHAPTER###` for Ogg/FLAC, Opus chapters), automatically remapping chapter timestamps when clips were cut or collapsed.
 
 On Gentoo Linux, you can install both the CLI and the Audacity 3 module from [`vitaly-zdanevich-overlay`](https://github.com/vitaly-zdanevich/gentoo-overlay):
 
@@ -170,9 +174,16 @@ Then in Audacity 3: open **Edit > Preferences > Modules**, set **`mod-export-no-
    - **Multiple segments (concat):** extracts each kept clip via stream copy (`-c copy`) into a temporary directory, generates matching silent frames for any timeline gaps between clips (pure MPEG Layer III silent frames for MP3, `ffmpeg anullsrc` for AAC/Opus/WAV/etc. — original clips are never re-encoded), writes an escaped `ffconcat` list, and runs `ffmpeg -f concat -safe 0 -i concat.txt -i input -map 0 -map_metadata 1 -c copy output` to preserve original metadata.
    - **Split mode (`--split`):** writes one stream-copied file per segment named from its index and sanitized label/clip title, tagging `title` and `track`.
 
+### Lossless volume & chapters (zero re-encoding)
+
+- **Opus (`.opus` / Ogg Opus):** Track volume (or `--gain-db`) is patched directly into the `OpusHead` header's `output_gain` field (`1/256 dB` precision) with recomputed Ogg CRC-32 — applied unconditionally by **every** Opus player including web browsers.
+- **MP3 (`.mp3`):** Track volume (or `--gain-db`) **and Audacity clip volume envelopes / fades** are applied per 26 ms frame via MPEG Layer III `global_gain` in **1.5 dB steps** (updating CRC-16 on protected frames and skipping Xing/Info headers) — works in every MP3 player without re-encoding.
+- **Other formats (M4A/AAC, ALAC, Ogg Vorbis, FLAC, etc.):** Track volume (or `--gain-db`) is written additively to `REPLAYGAIN_TRACK_GAIN` metadata (note: ReplayGain tags are optional and ignored by players/browsers unless ReplayGain playback is enabled).
+- **Chapters from Label Tracks:** Point or region labels are embedded without re-encoding into MP3 (ID3v2 `CHAP`), M4A/MP4/M4B, Ogg Opus, Ogg Vorbis (`CHAPTER###`), and FLAC (`CHAPTER###`), remapping timestamps automatically when clips were trimmed or collapsed.
+
 ### Limitations
 
-- **No DSP:** Effects, volume/gain/pan, fades, envelopes, resampling, pitch/speed stretching, and multi-track mixing cannot be performed without re-encoding.
+- **No general DSP:** Effects, pan, resampling, pitch/speed stretching, multi-track mixing, and non-MP3 volume envelopes cannot be performed without re-encoding.
 - **Codec frame granularity:** Lossy codecs cut on packet boundaries (~10-26 ms for Vorbis/Opus/AAC/MP3), so output timestamps may shift slightly from sample-accurate Audacity positions.
 - **Timeline gap silence:** Gaps between clips are preserved as generated silence matching the source codec, sample rate, and channels (original clips stay `-c copy` untouched). Pass `--collapse-gaps` in the CLI — or drag clips together in Audacity — to join clips back-to-back without silence. For Ogg Vorbis, timeline gaps are automatically collapsed (joined back-to-back) because generated Vorbis silence has incompatible encoder codebook headers.
 

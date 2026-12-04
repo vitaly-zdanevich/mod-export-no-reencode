@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import __version__
 from .aup import AudacityProjectInfo, ProjectParseError, load_project
+from .bitstream import linear_gain_to_db
 from .discover import MediaDiscoveryError, discover_media_file
 from .ffmpeg import (
     FFmpegError,
@@ -188,6 +189,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overlay metadata tags stored in the Audacity project onto the output file(s).",
     )
+    parser.add_argument(
+        "--chapters",
+        action="store_true",
+        help="Embed labels from the Label Track as native chapter markers (MP3/M4A/Opus/Ogg/FLAC).",
+    )
+    parser.add_argument(
+        "--gain-db",
+        type=float,
+        default=0.0,
+        help=(
+            "Additional lossless gain adjustment in dB "
+            "(Opus output_gain, MP3 1.5 dB global_gain, or ReplayGain tag)."
+        ),
+    )
+    parser.add_argument(
+        "--no-gain",
+        action="store_true",
+        help="Ignore Audacity track volume and clip envelopes during stream-copy export.",
+    )
 
     stream_group = parser.add_mutually_exclusive_group()
     stream_group.add_argument(
@@ -321,9 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.all_streams:
         stream_selection = "all"
 
-    primary_audio_codec = (
-        media_info.audio_streams[0].codec_name.lower() if media_info.audio_streams else ""
-    )
+    primary_audio_codec = media_info.primary_audio_codec
     is_vorbis = primary_audio_codec == "vorbis"
 
     preserve_gaps = (
@@ -332,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         and not is_vorbis
         and not (bool(media_info.video_streams) and stream_selection != "audio")
     )
+    apply_gain = not args.no_gain
 
     try:
         plan = build_export_plan(
@@ -342,10 +361,20 @@ def main(argv: list[str] | None = None) -> int:
             label_track=args.label_track,
             invert=args.invert,
             preserve_gaps=preserve_gaps,
+            codec=primary_audio_codec,
+            apply_gain=apply_gain,
+            include_chapters=args.chapters and not args.split,
         )
     except PlanningError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    track_gain_db = (
+        linear_gain_to_db(plan.track_gain)
+        if (apply_gain and abs(plan.track_gain - 1.0) > 1e-4)
+        else 0.0
+    )
+    total_gain_db = track_gain_db + float(args.gain_db)
 
     if is_vorbis and not args.collapse_gaps and plan.collapsed_gaps:
         plan.warnings.append(
@@ -386,6 +415,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"  {idx:02d}. [{_fmt_time(seg.start)} .. {_fmt_time(seg.end)}] "
                 f"({_fmt_time(seg.duration)}){label_part}"
             )
+    if plan.chapters:
+        print(f"Chapters ({len(plan.chapters)}):")
+        for idx, ch in enumerate(plan.chapters, start=1):
+            print(f"  {idx:02d}. [{_fmt_time(ch.start)} .. {_fmt_time(ch.end)}] {ch.title!r}")
+    if abs(total_gain_db) > 0.01 or plan.has_envelope_gain:
+        if primary_audio_codec == "opus":
+            gain_method = "OpusHead output_gain (all players)"
+        elif primary_audio_codec == "mp3":
+            gain_method = "MP3 global_gain 1.5 dB steps (all players)"
+        else:
+            gain_method = "REPLAYGAIN_TRACK_GAIN metadata tag"
+        env_note = " + clip envelope" if plan.has_envelope_gain else ""
+        print(f"Lossless gain: {total_gain_db:+.2f} dB{env_note} via {gain_method}")
 
     if project.source_kind == "live_pipe" and plan.mode == "clips":
         print(
@@ -411,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
                 stream_selection=stream_selection,
                 overwrite=args.overwrite,
                 extra_metadata=extra_metadata,
+                gain_db=total_gain_db,
                 dry_run=args.dry_run,
                 verbose=args.verbose,
                 ffmpeg_bin=args.ffmpeg,
@@ -429,6 +472,8 @@ def main(argv: list[str] | None = None) -> int:
                 stream_selection=stream_selection,
                 overwrite=args.overwrite,
                 extra_metadata=extra_metadata,
+                chapters=plan.chapters or None,
+                gain_db=total_gain_db,
                 dry_run=args.dry_run,
                 verbose=args.verbose,
                 ffmpeg_bin=args.ffmpeg,

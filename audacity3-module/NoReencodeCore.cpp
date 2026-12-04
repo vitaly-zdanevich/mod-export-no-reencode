@@ -168,6 +168,16 @@ bool hasClipEdits(const TrackData& track) {
     return c.trimLeft > 1e-4 || c.trimRight > 1e-4;
 }
 
+Segment makeSegment(double start, double end, std::string label = "", bool isSilence = false) {
+    Segment seg;
+    seg.start = start;
+    seg.end = end;
+    seg.label = std::move(label);
+    seg.isSilence = isSilence;
+    seg.timelineStart = start;
+    return seg;
+}
+
 std::vector<Segment> invertSegments(const std::vector<Segment>& segments, double mediaDuration) {
     std::vector<std::pair<double, double>> clamped;
     for (const auto& seg : segments) {
@@ -178,7 +188,7 @@ std::vector<Segment> invertSegments(const std::vector<Segment>& segments, double
         }
     }
     if (clamped.empty()) {
-        return {{0.0, mediaDuration, ""}};
+        return {makeSegment(0.0, mediaDuration)};
     }
     std::sort(clamped.begin(), clamped.end());
     std::vector<std::pair<double, double>> merged;
@@ -194,12 +204,12 @@ std::vector<Segment> invertSegments(const std::vector<Segment>& segments, double
     double cursor = 0.0;
     for (const auto& [s, e] : merged) {
         if (s - cursor > kMinSegmentSec) {
-            kept.push_back({cursor, s, ""});
+            kept.push_back(makeSegment(cursor, s));
         }
         cursor = std::max(cursor, e);
     }
     if (mediaDuration - cursor > kMinSegmentSec) {
-        kept.push_back({cursor, mediaDuration, ""});
+        kept.push_back(makeSegment(cursor, mediaDuration));
     }
     return kept;
 }
@@ -216,6 +226,113 @@ bool useOutputSideSeek(const MediaProbe& probe) {
     return ext == ".ogg" || ext == ".oga" || ext == ".opus";
 }
 
+bool isMp4FamilyPath(const std::string& pathStr) {
+    const std::string ext = toLower(fs::path(pathStr).extension().string());
+    return ext == ".m4a" || ext == ".mp4" || ext == ".m4b" || ext == ".m4v" || ext == ".mov";
+}
+
+bool usesVorbisCommentChapters(const MediaProbe& probe) {
+    const std::string codec = toLower(probe.audioCodec);
+    return codec == "vorbis" || codec == "flac";
+}
+
+std::string escapeFfmetadataValue(const std::string& val) {
+    std::string out;
+    out.reserve(val.size() + 8);
+    for (char ch : val) {
+        if (ch == '\\' || ch == '=' || ch == ';' || ch == '#') {
+            out.push_back('\\');
+            out.push_back(ch);
+        } else if (ch == '\n') {
+            out += "\\\n";
+        } else if (ch != '\r') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+std::string formatFfmetadataChapters(const std::vector<Chapter>& chapters) {
+    std::ostringstream oss;
+    oss << ";FFMETADATA1\n";
+    for (size_t i = 0; i < chapters.size(); ++i) {
+        const auto& ch = chapters[i];
+        const int64_t startMs = std::max<int64_t>(0, static_cast<int64_t>(std::llround(ch.start * 1000.0)));
+        const int64_t endMs =
+            std::max<int64_t>(startMs + 1, static_cast<int64_t>(std::llround(ch.end * 1000.0)));
+        const std::string title = trim(ch.title).empty() ? ("Chapter " + std::to_string(i + 1)) : trim(ch.title);
+        oss << "[CHAPTER]\n"
+            << "TIMEBASE=1/1000\n"
+            << "START=" << startMs << "\n"
+            << "END=" << endMs << "\n"
+            << "title=" << escapeFfmetadataValue(title) << "\n";
+    }
+    return oss.str();
+}
+
+std::string formatVorbisChapterTs(double seconds) {
+    const int64_t totalMs = std::max<int64_t>(0, static_cast<int64_t>(std::llround(seconds * 1000.0)));
+    const int64_t ms = totalMs % 1000;
+    const int64_t totalSec = totalMs / 1000;
+    const int64_t sec = totalSec % 60;
+    const int64_t totalMin = totalSec / 60;
+    const int64_t mins = totalMin % 60;
+    const int64_t hours = totalMin / 60;
+    std::ostringstream oss;
+    oss << std::setfill('0') << std::setw(2) << hours << ':'
+        << std::setw(2) << mins << ':'
+        << std::setw(2) << sec << '.'
+        << std::setw(3) << ms;
+    return oss.str();
+}
+
+std::vector<std::pair<std::string, std::string>> buildVorbisCommentChapterTags(
+    const std::vector<Chapter>& chapters) {
+    std::vector<std::pair<std::string, std::string>> tags;
+    for (size_t i = 0; i < chapters.size(); ++i) {
+        std::ostringstream num;
+        num << std::setfill('0') << std::setw(3) << (i + 1);
+        const std::string title =
+            trim(chapters[i].title).empty() ? ("Chapter " + std::to_string(i + 1)) : trim(chapters[i].title);
+        tags.emplace_back("CHAPTER" + num.str(), formatVorbisChapterTs(chapters[i].start));
+        tags.emplace_back("CHAPTER" + num.str() + "NAME", title);
+    }
+    return tags;
+}
+
+std::vector<std::pair<std::string, std::string>> buildReplayGainTags(
+    const MediaProbe& probe,
+    double gainDb) {
+    const std::string codec = toLower(probe.audioCodec);
+    if (std::abs(gainDb) <= 0.01 || codec.empty() || codec == "opus" || codec == "mp3") {
+        return {};
+    }
+    const double totalDb = parseReplayGainDb(probe.existingTags) + gainDb;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2) << (totalDb >= 0.0 ? "+" : "") << totalDb << " dB";
+    return {{"REPLAYGAIN_TRACK_GAIN", oss.str()}};
+}
+
+void appendCustomTags(
+    std::vector<std::string>& args,
+    const MediaProbe& probe,
+    const std::string& outputPath,
+    const std::vector<std::pair<std::string, std::string>>& customTags) {
+    if (customTags.empty()) {
+        return;
+    }
+    if (isMp4FamilyPath(outputPath)) {
+        args.push_back("-movflags");
+        args.push_back("use_metadata_tags");
+    }
+    const std::string metaFlag =
+        (toLower(probe.audioCodec) == "vorbis") ? "-metadata:s:a:0" : "-metadata";
+    for (const auto& [k, v] : customTags) {
+        args.push_back(metaFlag);
+        args.push_back(k + "=" + v);
+    }
+}
+
 std::vector<std::string> buildExtractArgs(
     const std::string& ffmpegBin,
     const MediaProbe& probe,
@@ -223,27 +340,18 @@ std::vector<std::string> buildExtractArgs(
     const std::string& outputPath,
     const std::vector<std::pair<std::string, std::string>>& extraMetadata,
     bool isIntermediate = false,
-    bool replaceMetadata = false) {
+    bool replaceMetadata = false,
+    const std::vector<std::pair<std::string, std::string>>& customMetadata = {},
+    const std::string& chaptersFile = "") {
     std::vector<std::string> args = {
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
     };
     const bool needStart = seg.start > kEndEpsilonSec;
     const bool needEnd = !probe.duration.has_value() || seg.end < (*probe.duration - kEndEpsilonSec);
+    const bool outputSeek = useOutputSideSeek(probe);
+    const bool hasChaptersFile = !chaptersFile.empty() && !isIntermediate;
 
-    if (useOutputSideSeek(probe)) {
-        // Output-side -ss / -t for Ogg audio gives packet-level precision
-        // instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
-        args.push_back("-i");
-        args.push_back(probe.path);
-        if (needStart) {
-            args.push_back("-ss");
-            args.push_back(formatSecondsFixed(seg.start));
-        }
-        if (needEnd) {
-            args.push_back("-t");
-            args.push_back(formatSecondsFixed(seg.duration()));
-        }
-    } else {
+    if (!outputSeek) {
         if (needStart) {
             args.push_back("-ss");
             args.push_back(formatSecondsFixed(seg.start));
@@ -252,17 +360,45 @@ std::vector<std::string> buildExtractArgs(
             args.push_back("-to");
             args.push_back(formatSecondsFixed(seg.end));
         }
-        args.push_back("-i");
-        args.push_back(probe.path);
     }
+    args.push_back("-i");
+    args.push_back(probe.path);
+
+    if (hasChaptersFile) {
+        args.push_back("-f");
+        args.push_back("ffmetadata");
+        args.push_back("-i");
+        args.push_back(chaptersFile);
+    }
+
+    if (outputSeek) {
+        // Output-side -ss / -t for Ogg audio gives packet-level precision
+        // instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
+        if (needStart) {
+            args.push_back("-ss");
+            args.push_back(formatSecondsFixed(seg.start));
+        }
+        if (needEnd) {
+            args.push_back("-t");
+            args.push_back(formatSecondsFixed(seg.duration()));
+        }
+    }
+
     appendStreamMapArgs(probe, args);
     if (!isIntermediate) {
         args.push_back("-map_metadata");
         args.push_back(replaceMetadata ? "-1" : "0");
     }
+    if (hasChaptersFile) {
+        args.push_back("-map_chapters");
+        args.push_back("1");
+    }
     for (const auto& [k, v] : extraMetadata) {
         args.push_back("-metadata");
         args.push_back(k + "=" + v);
+    }
+    if (!isIntermediate) {
+        appendCustomTags(args, probe, outputPath, customMetadata);
     }
     args.push_back("-c");
     args.push_back("copy");
@@ -276,6 +412,135 @@ std::vector<std::string> buildExtractArgs(
     args.push_back("make_zero");
     args.push_back(outputPath);
     return args;
+}
+
+std::string applyPostExportGain(
+    const MediaProbe& probe,
+    const std::vector<Segment>& segments,
+    const std::string& outputPath,
+    double gainDb) {
+    const std::string codec = toLower(probe.audioCodec);
+    bool hasEnv = false;
+    for (const auto& s : segments) {
+        if (!s.isSilence && !s.envelopePoints.empty()) {
+            hasEnv = true;
+            break;
+        }
+    }
+
+    if (codec == "opus" && std::abs(gainDb) > 0.005) {
+        std::string err;
+        applyOpusOutputGain(outputPath, gainDb, &err);
+        return err;
+    }
+
+    if (codec == "mp3" && (std::abs(gainDb) > 0.005 || hasEnv)) {
+        struct OutSpan {
+            double outStart;
+            double outEnd;
+            const Segment* seg;
+        };
+        std::vector<OutSpan> spans;
+        double cursor = 0.0;
+        for (const auto& seg : segments) {
+            const double d = seg.duration();
+            if (d > 0.0) {
+                spans.push_back({cursor, cursor + d, &seg});
+                cursor += d;
+            }
+        }
+        auto gainAt = [&](double tOut) -> double {
+            for (size_t i = 0; i < spans.size(); ++i) {
+                if (tOut < spans[i].outEnd || i + 1 == spans.size()) {
+                    const Segment& seg = *spans[i].seg;
+                    if (seg.isSilence) {
+                        return 0.0;
+                    }
+                    double envDb = 0.0;
+                    if (!seg.envelopePoints.empty()) {
+                        const double tEnv = seg.envelopeOrigin + std::max(0.0, tOut - spans[i].outStart);
+                        const double val = evaluateEnvelopeGain(seg.envelopePoints, tEnv, seg.envelopeDefault);
+                        envDb = linearGainToDb(val);
+                    }
+                    return gainDb + envDb;
+                }
+            }
+            return gainDb;
+        };
+        std::string err;
+        applyMp3GlobalGain(outputPath, gainAt, &err);
+        return err;
+    }
+
+    return {};
+}
+
+std::vector<Chapter> buildChaptersFromLabels(
+    const LabelTrackData& labelTrack,
+    const std::vector<Segment>& segments,
+    double totalOutputDuration) {
+    auto labels = labelTrack.labels;
+    std::sort(labels.begin(), labels.end(), [](const LabelData& a, const LabelData& b) {
+        return a.start != b.start ? a.start < b.start : a.end < b.end;
+    });
+    if (labels.empty() || totalOutputDuration <= kMinSegmentSec) {
+        return {};
+    }
+
+    struct Span {
+        double tl0;
+        double tl1;
+        double out0;
+        double out1;
+    };
+    std::vector<Span> spans;
+    double outCursor = 0.0;
+    for (const auto& seg : segments) {
+        const double dur = seg.duration();
+        if (dur <= 0.0) {
+            continue;
+        }
+        const double tl0 = seg.timelineStart;
+        spans.push_back({tl0, tl0 + dur, outCursor, outCursor + dur});
+        outCursor += dur;
+    }
+
+    auto mapTime = [&](double t) -> double {
+        if (spans.empty()) {
+            return std::clamp(t, 0.0, totalOutputDuration);
+        }
+        if (t <= spans.front().tl0) {
+            return spans.front().out0;
+        }
+        double prevOutEnd = spans.front().out0;
+        for (const auto& sp : spans) {
+            if (t >= sp.tl0 && t <= sp.tl1) {
+                return sp.out0 + (t - sp.tl0);
+            }
+            if (t < sp.tl0) {
+                return prevOutEnd;
+            }
+            prevOutEnd = sp.out1;
+        }
+        return totalOutputDuration;
+    };
+
+    std::vector<Chapter> chapters;
+    for (size_t i = 0; i < labels.size(); ++i) {
+        const double chStart = mapTime(labels[i].start);
+        double chEnd = totalOutputDuration;
+        if (labels[i].isPoint()) {
+            if (i + 1 < labels.size()) {
+                chEnd = mapTime(labels[i + 1].start);
+            }
+        } else {
+            chEnd = mapTime(labels[i].end);
+        }
+        if (chEnd - chStart > kMinSegmentSec) {
+            chapters.push_back({chStart, chEnd, labels[i].title});
+        }
+    }
+    return chapters;
 }
 
 void upsertMetadata(
@@ -522,7 +787,7 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
         "-v",
         "error",
         "-show_entries",
-        "format=duration,bit_rate:stream=codec_type,codec_name,sample_rate,channels,bit_rate,sample_fmt:stream_disposition=attached_pic",
+        "format=duration,bit_rate:format_tags:stream=codec_type,codec_name,sample_rate,channels,bit_rate,sample_fmt:stream_disposition=attached_pic:stream_tags",
         "-of",
         "default=noprint_wrappers=0",
         mediaPath,
@@ -622,6 +887,8 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
                 currentSampleFmt = val;
             } else if (key == "DISPOSITION:attached_pic") {
                 currentAttachedPic = (val == "1");
+            } else if (key.rfind("TAG:", 0) == 0) {
+                probe.existingTags.emplace_back(key.substr(4), val);
             }
         } else if (section == Section::Format) {
             if (key == "duration" && val != "N/A" && !val.empty()) {
@@ -634,6 +901,8 @@ MediaProbe probeMedia(const std::string& mediaPath, const std::string& ffprobeBi
                     formatBitRate = std::stoll(val);
                 } catch (...) {
                 }
+            } else if (key.rfind("TAG:", 0) == 0) {
+                probe.existingTags.emplace_back(key.substr(4), val);
             }
         }
     }
@@ -793,8 +1062,11 @@ ExportPlan buildExportPlan(
     std::optional<double> mediaDuration,
     ExportMode mode,
     bool invert,
-    bool preserveGaps) {
+    bool preserveGaps,
+    const std::string& audioCodec,
+    bool includeChapters) {
     ExportPlan plan;
+    const std::string codecLower = toLower(audioCodec);
 
     const auto audibleWaves = audibleWaveTracks(snapshot);
     const LabelTrackData* firstLabels = nullptr;
@@ -810,14 +1082,17 @@ ExportPlan buildExportPlan(
 
     ExportMode resolved = mode;
     if (resolved == ExportMode::Auto) {
-        if (firstLabels != nullptr && (audibleWaves.empty() || !hasClipEdits(*audibleWaves[0]))) {
+        if (includeChapters && !audibleWaves.empty()) {
+            resolved = ExportMode::Clips;
+        } else if (firstLabels != nullptr && (audibleWaves.empty() || !hasClipEdits(*audibleWaves[0]))) {
             resolved = ExportMode::Labels;
         } else if (!audibleWaves.empty()) {
             resolved = ExportMode::Clips;
             if (firstLabels != nullptr) {
                 plan.warnings.push_back(
                     "Project has both edited clips and labels; exporting clips. "
-                    "Use the label-specific menu item if you want to cut by labels.");
+                    "Use 'Remove Labeled Regions' to cut by labels, or 'Embed Labels as Chapters' "
+                    "to write labels as chapter markers.");
             }
         } else if (firstLabels != nullptr) {
             resolved = ExportMode::Labels;
@@ -841,6 +1116,7 @@ ExportPlan buildExportPlan(
         const TrackData& track = *audibleWaves[0];
         plan.sourceDescription = "wave track '" + track.name + "' (" +
                                  std::to_string(track.clips.size()) + " clip(s))";
+        plan.trackGain = track.gain;
 
         if (!snapshot.masterActiveEffects.empty()) {
             plan.warnings.push_back(
@@ -851,8 +1127,18 @@ ExportPlan buildExportPlan(
                 "Active track realtime effects will be ignored during stream copy.");
         }
         if (std::abs(track.gain - 1.0) > 1e-4) {
-            plan.warnings.push_back(
-                "Track gain is not 1.0; volume changes are ignored during stream copy.");
+            const double gainDb = linearGainToDb(track.gain);
+            if (codecLower.empty()) {
+                plan.warnings.push_back(
+                    "Track gain is not 1.0; volume changes are ignored during stream copy.");
+            } else if (codecLower != "opus" && codecLower != "mp3") {
+                std::ostringstream oss;
+                oss << std::fixed << std::setprecision(2)
+                    << "Track gain (" << (gainDb >= 0.0 ? "+" : "") << gainDb
+                    << " dB) will be written as a REPLAYGAIN_TRACK_GAIN metadata tag "
+                       "(players without ReplayGain enabled, such as browsers, may ignore it).";
+                plan.warnings.push_back(oss.str());
+            }
         }
         if (std::abs(track.pan) > 1e-4) {
             plan.warnings.push_back(
@@ -875,8 +1161,13 @@ ExportPlan buildExportPlan(
                     "Clip '" + clip.name + "' has pitch/speed changes; ignored during stream copy.");
             }
             if (clip.hasNonUnityEnvelope) {
-                plan.warnings.push_back(
-                    "Clip '" + clip.name + "' has envelope points; ignored during stream copy.");
+                if (codecLower == "mp3" && !invert) {
+                    plan.hasEnvelopeGain = true;
+                } else {
+                    plan.warnings.push_back(
+                        "Clip '" + clip.name + "' has envelope points; envelopes are only applied "
+                        "losslessly for MP3 (1.5 dB steps) and are ignored for other codecs.");
+                }
             }
             if (mediaDuration.has_value() && clip.sequenceDuration() > 0.0) {
                 const double diff = std::abs(clip.sequenceDuration() - *mediaDuration);
@@ -905,7 +1196,13 @@ ExportPlan buildExportPlan(
                     const double gap = clip.playStart() - *prevPlayEnd;
                     if (gap > kGapThresholdSec && !invert) {
                         if (preserveGaps) {
-                            plan.segments.push_back({0.0, gap, "silence", true});
+                            Segment silenceSeg;
+                            silenceSeg.start = 0.0;
+                            silenceSeg.end = gap;
+                            silenceSeg.label = "silence";
+                            silenceSeg.isSilence = true;
+                            silenceSeg.timelineStart = *prevPlayEnd;
+                            plan.segments.push_back(std::move(silenceSeg));
                         } else {
                             plan.collapsedGaps = true;
                         }
@@ -913,7 +1210,18 @@ ExportPlan buildExportPlan(
                         plan.warnings.push_back("Clips overlap on the timeline.");
                     }
                 }
-                plan.segments.push_back({start, end, clip.name, false});
+                Segment seg;
+                seg.start = start;
+                seg.end = end;
+                seg.label = clip.name;
+                seg.isSilence = false;
+                seg.timelineStart = clip.playStart();
+                if (clip.hasNonUnityEnvelope) {
+                    seg.envelopePoints = clip.envelopePoints;
+                    seg.envelopeDefault = clip.envelopeDefault;
+                    seg.envelopeOrigin = start;
+                }
+                plan.segments.push_back(std::move(seg));
                 prevPlayEnd = clip.playEnd();
             }
         }
@@ -960,14 +1268,14 @@ ExportPlan buildExportPlan(
                 return plan;
             }
             if (labels[0].start > kMinSegmentSec) {
-                plan.segments.push_back({0.0, std::min(labels[0].start, *mediaDuration), ""});
+                plan.segments.push_back(makeSegment(0.0, std::min(labels[0].start, *mediaDuration)));
             }
             for (size_t i = 0; i < labels.size(); ++i) {
                 const double s = std::clamp(labels[i].start, 0.0, *mediaDuration);
                 const double nextS = (i + 1 < labels.size()) ? labels[i + 1].start : *mediaDuration;
                 const double e = std::clamp(nextS, s, *mediaDuration);
                 if (e - s > kMinSegmentSec) {
-                    plan.segments.push_back({s, e, labels[i].title});
+                    plan.segments.push_back(makeSegment(s, e, labels[i].title));
                 }
             }
         } else {
@@ -985,7 +1293,7 @@ ExportPlan buildExportPlan(
                     e = std::min(e, *mediaDuration);
                 }
                 if (e - s > kMinSegmentSec) {
-                    plan.segments.push_back({s, e, lbl.title});
+                    plan.segments.push_back(makeSegment(s, e, lbl.title));
                 }
             }
             if (invert) {
@@ -1000,8 +1308,394 @@ ExportPlan buildExportPlan(
 
     if (plan.segments.empty()) {
         plan.error = "Resulting export plan has no non-empty segments.";
+        return plan;
+    }
+
+    if (includeChapters) {
+        if (firstLabels == nullptr) {
+            plan.error = "Project contains no non-empty label track for chapters.";
+            return plan;
+        }
+        if (nonEmptyLabelTracks > 1) {
+            plan.warnings.push_back(
+                "Multiple label tracks found; embedding chapters from '" + firstLabels->name + "'.");
+        }
+        plan.chapters = buildChaptersFromLabels(*firstLabels, plan.segments, plan.totalDuration());
+        if (plan.chapters.empty()) {
+            plan.warnings.push_back(
+                "Label track '" + firstLabels->name + "' has no labels overlapping the exported "
+                "timeline; no chapters will be embedded.");
+        }
     }
     return plan;
+}
+
+double linearGainToDb(double gain) {
+    if (gain <= 1e-5) {
+        return -96.0;
+    }
+    return 20.0 * std::log10(gain);
+}
+
+double evaluateEnvelopeGain(
+    const std::vector<std::pair<double, double>>& points,
+    double t,
+    double defaultVal) {
+    if (points.empty()) {
+        return defaultVal;
+    }
+    if (t <= points.front().first) {
+        return points.front().second;
+    }
+    if (t >= points.back().first) {
+        return points.back().second;
+    }
+
+    size_t lo = 0;
+    size_t hi = points.size() - 1;
+    while (lo + 1 < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (points[mid].first <= t) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const double t0 = points[lo].first;
+    const double v0 = points[lo].second;
+    const double t1 = points[hi].first;
+    const double v1 = points[hi].second;
+    const double span = t1 - t0;
+    if (span <= 1e-12) {
+        return v1;
+    }
+    const double frac = (t - t0) / span;
+    if (v0 > 0.0 && v1 > 0.0) {
+        return v0 * std::pow(v1 / v0, frac);
+    }
+    return v0 + (v1 - v0) * frac;
+}
+
+double parseReplayGainDb(const std::vector<std::pair<std::string, std::string>>& tags) {
+    for (const auto& [k, v] : tags) {
+        if (toUpper(trim(k)) == "REPLAYGAIN_TRACK_GAIN") {
+            try {
+                size_t idx = 0;
+                const double parsed = std::stod(trim(v), &idx);
+                if (idx > 0 && std::isfinite(parsed)) {
+                    return parsed;
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return 0.0;
+}
+
+namespace {
+
+uint32_t oggCrc32(const uint8_t* data, size_t len) {
+    static uint32_t table[256] = {};
+    static bool initialized = false;
+    if (!initialized) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t r = i << 24;
+            for (int b = 0; b < 8; ++b) {
+                r = (r & 0x80000000U) ? ((r << 1) ^ 0x04C11DB7U) : (r << 1);
+            }
+            table[i] = r;
+        }
+        initialized = true;
+    }
+    uint32_t crc = 0;
+    for (size_t i = 0; i < len; ++i) {
+        crc = (crc << 8) ^ table[((crc >> 24) ^ data[i]) & 0xFFU];
+    }
+    return crc;
+}
+
+uint32_t readBitsBe(const std::vector<uint8_t>& buf, size_t bitOffset, int width) {
+    uint32_t val = 0;
+    for (int i = 0; i < width; ++i) {
+        const size_t pos = bitOffset + static_cast<size_t>(i);
+        const uint8_t bit = (buf[pos >> 3] >> (7 - (pos & 7))) & 1U;
+        val = (val << 1) | bit;
+    }
+    return val;
+}
+
+void writeBitsBe(std::vector<uint8_t>& buf, size_t bitOffset, int width, uint32_t value) {
+    for (int i = 0; i < width; ++i) {
+        const size_t pos = bitOffset + static_cast<size_t>(i);
+        const int shift = 7 - static_cast<int>(pos & 7);
+        const uint8_t bit = static_cast<uint8_t>((value >> (width - 1 - i)) & 1U);
+        if (bit) {
+            buf[pos >> 3] |= static_cast<uint8_t>(1U << shift);
+        } else {
+            buf[pos >> 3] &= static_cast<uint8_t>(~(1U << shift));
+        }
+    }
+}
+
+uint16_t mp3Crc16(const uint8_t* hdrTail, const uint8_t* sideInfo, size_t sideLen) {
+    uint16_t crc = 0xFFFF;
+    auto update = [&](const uint8_t* p, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= static_cast<uint16_t>(p[i]) << 8;
+            for (int b = 0; b < 8; ++b) {
+                crc = (crc & 0x8000U) ? static_cast<uint16_t>((crc << 1) ^ 0x8005U)
+                                      : static_cast<uint16_t>(crc << 1);
+            }
+        }
+    };
+    update(hdrTail, 2);
+    update(sideInfo, sideLen);
+    return crc;
+}
+
+} // namespace
+
+double applyOpusOutputGain(const std::string& path, double gainDb, std::string* errorOut) {
+    const int deltaQ78 = static_cast<int>(std::llround(gainDb * 256.0));
+    if (deltaQ78 == 0) {
+        return 0.0;
+    }
+
+    std::fstream fsFile(path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!fsFile) {
+        if (errorOut) {
+            *errorOut = "Could not open Ogg Opus file for output_gain patching: " + path;
+        }
+        return 0.0;
+    }
+
+    uint8_t hdr[27] = {};
+    fsFile.read(reinterpret_cast<char*>(hdr), 27);
+    if (fsFile.gcount() < 27 || std::memcmp(hdr, "OggS", 4) != 0) {
+        if (errorOut) {
+            *errorOut = "Not a valid Ogg file (missing OggS magic): " + path;
+        }
+        return 0.0;
+    }
+
+    const size_t nSegs = hdr[26];
+    std::vector<uint8_t> segTable(nSegs);
+    if (nSegs > 0) {
+        fsFile.read(reinterpret_cast<char*>(segTable.data()), static_cast<std::streamsize>(nSegs));
+        if (static_cast<size_t>(fsFile.gcount()) < nSegs) {
+            if (errorOut) {
+                *errorOut = "Truncated Ogg segment table in " + path;
+            }
+            return 0.0;
+        }
+    }
+
+    size_t bodyLen = 0;
+    for (uint8_t s : segTable) {
+        bodyLen += s;
+    }
+    std::vector<uint8_t> body(bodyLen);
+    if (bodyLen > 0) {
+        fsFile.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(bodyLen));
+    }
+    if (static_cast<size_t>(fsFile.gcount()) < bodyLen || bodyLen < 19 ||
+        std::memcmp(body.data(), "OpusHead", 8) != 0) {
+        if (errorOut) {
+            *errorOut = "First Ogg page does not contain an OpusHead header: " + path;
+        }
+        return 0.0;
+    }
+
+    std::vector<uint8_t> page;
+    page.reserve(27 + nSegs + bodyLen);
+    page.insert(page.end(), hdr, hdr + 27);
+    page.insert(page.end(), segTable.begin(), segTable.end());
+    page.insert(page.end(), body.begin(), body.end());
+
+    const size_t gainOff = 27 + nSegs + 16;
+    const uint16_t rawOld =
+        static_cast<uint16_t>(page[gainOff]) | (static_cast<uint16_t>(page[gainOff + 1]) << 8);
+    const int16_t oldQ78 = static_cast<int16_t>(rawOld);
+    const int clamped = std::clamp(static_cast<int>(oldQ78) + deltaQ78, -32768, 32767);
+    const int actualDelta = clamped - static_cast<int>(oldQ78);
+    if (actualDelta == 0) {
+        return 0.0;
+    }
+
+    const uint16_t rawNew = static_cast<uint16_t>(static_cast<int16_t>(clamped));
+    page[gainOff] = static_cast<uint8_t>(rawNew & 0xFFU);
+    page[gainOff + 1] = static_cast<uint8_t>((rawNew >> 8) & 0xFFU);
+
+    page[22] = page[23] = page[24] = page[25] = 0;
+    const uint32_t crc = oggCrc32(page.data(), page.size());
+    page[22] = static_cast<uint8_t>(crc & 0xFFU);
+    page[23] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+    page[24] = static_cast<uint8_t>((crc >> 16) & 0xFFU);
+    page[25] = static_cast<uint8_t>((crc >> 24) & 0xFFU);
+
+    fsFile.seekp(0, std::ios::beg);
+    fsFile.write(reinterpret_cast<const char*>(page.data()), static_cast<std::streamsize>(page.size()));
+    fsFile.flush();
+    if (!fsFile) {
+        if (errorOut) {
+            *errorOut = "Failed writing patched OpusHead page to " + path;
+        }
+        return 0.0;
+    }
+    return static_cast<double>(actualDelta) / 256.0;
+}
+
+int applyMp3GlobalGain(
+    const std::string& path,
+    const std::function<double(double)>& gainDbAt,
+    std::string* errorOut) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        if (errorOut) {
+            *errorOut = "Could not open MP3 file for global_gain patching: " + path;
+        }
+        return 0;
+    }
+    std::vector<uint8_t> data(
+        (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+
+    size_t end = data.size();
+    if (end >= 128 && std::memcmp(data.data() + end - 128, "TAG", 3) == 0) {
+        end -= 128;
+    }
+
+    size_t pos = 0;
+    while (pos + 10 <= end && std::memcmp(data.data() + pos, "ID3", 3) == 0) {
+        const uint8_t flags = data[pos + 5];
+        const size_t tagSize = (static_cast<size_t>(data[pos + 6] & 0x7FU) << 21) |
+                               (static_cast<size_t>(data[pos + 7] & 0x7FU) << 14) |
+                               (static_cast<size_t>(data[pos + 8] & 0x7FU) << 7) |
+                               static_cast<size_t>(data[pos + 9] & 0x7FU);
+        const size_t footer = (flags & 0x10U) ? 10 : 0;
+        pos += 10 + tagSize + footer;
+    }
+
+    static constexpr int kBitratesV1[16] = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    static constexpr int kBitratesV2[16] = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    static constexpr double kStepDb = 1.505149978319906;
+
+    double audioTime = 0.0;
+    int modifiedFrames = 0;
+    bool changedAny = false;
+
+    while (pos + 4 <= end) {
+        const uint8_t b0 = data[pos];
+        const uint8_t b1 = data[pos + 1];
+        const uint8_t b2 = data[pos + 2];
+        const uint8_t b3 = data[pos + 3];
+        if (b0 != 0xFF || (b1 & 0xE0U) != 0xE0U) {
+            ++pos;
+            continue;
+        }
+        const int ver = (b1 >> 3) & 0x03;
+        const int layer = (b1 >> 1) & 0x03;
+        const int brIdx = (b2 >> 4) & 0x0F;
+        const int srIdx = (b2 >> 2) & 0x03;
+        if (ver == 1 || layer != 1 || brIdx == 0 || brIdx == 15 || srIdx == 3) {
+            ++pos;
+            continue;
+        }
+
+        const int padding = (b2 >> 1) & 0x01;
+        const bool hasCrc = (b1 & 0x01U) == 0;
+        const int nch = (((b3 >> 6) & 0x03) == 3) ? 1 : 2;
+        int sr = 44100;
+        if (ver == 3) {
+            static constexpr int kSr[3] = {44100, 48000, 32000};
+            sr = kSr[srIdx];
+        } else if (ver == 2) {
+            static constexpr int kSr[3] = {22050, 24000, 16000};
+            sr = kSr[srIdx];
+        } else {
+            static constexpr int kSr[3] = {11025, 12000, 8000};
+            sr = kSr[srIdx];
+        }
+
+        const int spf = (ver == 3) ? 1152 : 576;
+        const int kbps = (ver == 3) ? kBitratesV1[brIdx] : kBitratesV2[brIdx];
+        const size_t frameSize =
+            static_cast<size_t>(((ver == 3) ? 144 : 72) * kbps * 1000 / sr + padding);
+        const size_t sideLen = (ver == 3) ? (nch == 1 ? 17 : 32) : (nch == 1 ? 9 : 17);
+        const size_t sideStart = pos + 4 + (hasCrc ? 2 : 0);
+
+        if (frameSize < (sideStart - pos) + sideLen || pos + frameSize > end) {
+            ++pos;
+            continue;
+        }
+
+        const size_t xingPos = sideStart + sideLen;
+        const bool isXing =
+            (xingPos + 4 <= pos + frameSize &&
+             (std::memcmp(data.data() + xingPos, "Xing", 4) == 0 ||
+              std::memcmp(data.data() + xingPos, "Info", 4) == 0)) ||
+            (pos + 40 <= pos + frameSize && std::memcmp(data.data() + pos + 36, "VBRI", 4) == 0);
+        if (isXing) {
+            pos += frameSize;
+            continue;
+        }
+
+        const double frameDur = static_cast<double>(spf) / static_cast<double>(sr);
+        const double tMid = audioTime + 0.5 * frameDur;
+        const double gainDb = gainDbAt(tMid);
+        const int deltaSteps = static_cast<int>(std::llround(gainDb / kStepDb));
+        audioTime += frameDur;
+
+        if (deltaSteps != 0) {
+            const int nGranules = (ver == 3) ? 2 : 1;
+            const size_t granuleBits = (ver == 3) ? 59 : 63;
+            const size_t baseBits = (ver == 3) ? (nch == 1 ? 18 : 20) : (nch == 1 ? 9 : 10);
+
+            bool frameChanged = false;
+            for (int gr = 0; gr < nGranules; ++gr) {
+                for (int ch = 0; ch < nch; ++ch) {
+                    const size_t entryBit =
+                        sideStart * 8 + baseBits + static_cast<size_t>(gr * nch + ch) * granuleBits;
+                    if (readBitsBe(data, entryBit, 12) == 0) {
+                        continue;
+                    }
+                    const size_t gainBit = entryBit + 21;
+                    const int oldGain = static_cast<int>(readBitsBe(data, gainBit, 8));
+                    const int newGain = std::clamp(oldGain + deltaSteps, 0, 255);
+                    if (newGain != oldGain) {
+                        writeBitsBe(data, gainBit, 8, static_cast<uint32_t>(newGain));
+                        frameChanged = true;
+                    }
+                }
+            }
+
+            if (frameChanged) {
+                if (hasCrc) {
+                    const uint16_t crc =
+                        mp3Crc16(data.data() + pos + 2, data.data() + sideStart, sideLen);
+                    data[pos + 4] = static_cast<uint8_t>((crc >> 8) & 0xFFU);
+                    data[pos + 5] = static_cast<uint8_t>(crc & 0xFFU);
+                }
+                ++modifiedFrames;
+                changedAny = true;
+            }
+        }
+
+        pos += frameSize;
+    }
+
+    if (changedAny) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        ofs.flush();
+        if (!ofs && errorOut) {
+            *errorOut = "Failed writing patched MP3 global_gain frames to " + path;
+        }
+    }
+    return modifiedFrames;
 }
 
 std::string sanitizeFilename(const std::string& name, size_t maxLength) {
@@ -1155,7 +1849,9 @@ std::string exportConcat(
     const std::vector<std::pair<std::string, std::string>>& projectTags,
     bool applyProjectTags,
     const std::string& ffmpegBin,
-    bool replaceMetadata) {
+    bool replaceMetadata,
+    const std::vector<Chapter>& chapters,
+    double gainDb) {
     if (segments.empty()) {
         return "No segments to export.";
     }
@@ -1174,18 +1870,64 @@ std::string exportConcat(
 
     const auto extraMeta = applyProjectTags ? mapProjectTags(projectTags)
                                             : std::vector<std::pair<std::string, std::string>>{};
+    const bool useVorbisChapters = !chapters.empty() && usesVorbisCommentChapters(probe);
+    const bool useFfmetaChapters = !chapters.empty() && !useVorbisChapters;
+    auto customTags = buildReplayGainTags(probe, gainDb);
+    if (useVorbisChapters) {
+        const auto chTags = buildVorbisCommentChapterTags(chapters);
+        customTags.insert(customTags.end(), chTags.begin(), chTags.end());
+    }
 
     if (segments.size() == 1) {
         if (segments[0].isSilence) {
             return generateSilenceFile(probe, segments[0].duration(), outputPath, ffmpegBin);
         }
+        std::string chTmpDir;
+        std::string chFileStr;
+        struct TempDirGuard {
+            std::string dir;
+            ~TempDirGuard() {
+                if (!dir.empty()) {
+                    std::error_code cleanEc;
+                    fs::remove_all(dir, cleanEc);
+                }
+            }
+        } chGuard;
+
+        if (useFfmetaChapters) {
+            std::string tmpl =
+                (fs::temp_directory_path(ec) / "aup_no_reencode_ch_XXXXXX").string();
+            std::vector<char> tmplBuf(tmpl.begin(), tmpl.end());
+            tmplBuf.push_back('\0');
+            char* created = ::mkdtemp(tmplBuf.data());
+            if (created == nullptr) {
+                return "Failed to create temporary directory for chapters.";
+            }
+            chTmpDir = created;
+            chGuard.dir = chTmpDir;
+            const fs::path chPath = fs::path(chTmpDir) / "chapters.ffmeta";
+            {
+                std::ofstream ofs(chPath);
+                ofs << formatFfmetadataChapters(chapters);
+            }
+            chFileStr = chPath.string();
+        }
+
         const auto args = buildExtractArgs(
-            ffmpegBin, probe, segments[0], outputPath, extraMeta, false, replaceMetadata);
+            ffmpegBin,
+            probe,
+            segments[0],
+            outputPath,
+            extraMeta,
+            false,
+            replaceMetadata,
+            customTags,
+            chFileStr);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return "ffmpeg failed: " + trim(res.stderrText);
         }
-        return {};
+        return applyPostExportGain(probe, segments, outputPath, gainDb);
     }
 
     // Create temporary directory for intermediate stream-copied segments (and silence gaps)
@@ -1245,23 +1987,40 @@ std::string exportConcat(
         ffmpegBin, "-hide_banner", "-loglevel", "warning", "-y",
         "-f", "concat", "-safe", "0", "-i", concatFile.string(),
     };
-    if (replaceMetadata) {
-        concatArgs.push_back("-map");
-        concatArgs.push_back("0");
-        concatArgs.push_back("-map_metadata");
-        concatArgs.push_back("-1");
-    } else {
+    int nextInputIdx = 1;
+    int metaInputIdx = -1;
+    if (!replaceMetadata) {
         concatArgs.push_back("-i");
         concatArgs.push_back(probe.path);
-        concatArgs.push_back("-map");
-        concatArgs.push_back("0");
-        concatArgs.push_back("-map_metadata");
-        concatArgs.push_back("1");
+        metaInputIdx = nextInputIdx++;
+    }
+    int chapterInputIdx = -1;
+    if (useFfmetaChapters) {
+        const fs::path chPath = tmpDir / "chapters.ffmeta";
+        {
+            std::ofstream ofs(chPath);
+            ofs << formatFfmetadataChapters(chapters);
+        }
+        concatArgs.push_back("-f");
+        concatArgs.push_back("ffmetadata");
+        concatArgs.push_back("-i");
+        concatArgs.push_back(chPath.string());
+        chapterInputIdx = nextInputIdx++;
+    }
+
+    concatArgs.push_back("-map");
+    concatArgs.push_back("0");
+    concatArgs.push_back("-map_metadata");
+    concatArgs.push_back(replaceMetadata ? "-1" : std::to_string(metaInputIdx));
+    if (chapterInputIdx >= 0) {
+        concatArgs.push_back("-map_chapters");
+        concatArgs.push_back(std::to_string(chapterInputIdx));
     }
     for (const auto& [k, v] : extraMeta) {
         concatArgs.push_back("-metadata");
         concatArgs.push_back(k + "=" + v);
     }
+    appendCustomTags(concatArgs, probe, outputPath, customTags);
     concatArgs.push_back("-c");
     concatArgs.push_back("copy");
     concatArgs.push_back(outputPath);
@@ -1270,7 +2029,7 @@ std::string exportConcat(
     if (res.exitCode != 0) {
         return "ffmpeg concat failed: " + trim(res.stderrText);
     }
-    return {};
+    return applyPostExportGain(probe, segments, outputPath, gainDb);
 }
 
 std::pair<std::vector<std::string>, std::string> exportSplit(
@@ -1280,7 +2039,8 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const std::vector<std::pair<std::string, std::string>>& projectTags,
     bool applyProjectTags,
     const std::string& ffmpegBin,
-    bool replaceMetadata) {
+    bool replaceMetadata,
+    double gainDb) {
     std::vector<std::string> written;
     std::vector<Segment> audioSegments;
     for (const auto& seg : segments) {
@@ -1302,6 +2062,7 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const size_t width = std::max<size_t>(2, std::to_string(audioSegments.size()).size());
     const auto baseMeta = applyProjectTags ? mapProjectTags(projectTags)
                                            : std::vector<std::pair<std::string, std::string>>{};
+    const auto replayGainTags = buildReplayGainTags(probe, gainDb);
 
     std::set<std::string> usedLower;
     for (size_t i = 0; i < audioSegments.size(); ++i) {
@@ -1328,10 +2089,14 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
             segMeta, "track", std::to_string(i + 1) + "/" + std::to_string(audioSegments.size()));
 
         const auto args = buildExtractArgs(
-            ffmpegBin, probe, seg, outFile.string(), segMeta, false, replaceMetadata);
+            ffmpegBin, probe, seg, outFile.string(), segMeta, false, replaceMetadata, replayGainTags);
         const auto res = runProcess(args);
         if (res.exitCode != 0) {
             return {written, "ffmpeg split failed on " + outFile.string() + ": " + trim(res.stderrText)};
+        }
+        const std::string gainErr = applyPostExportGain(probe, {seg}, outFile.string(), gainDb);
+        if (!gainErr.empty()) {
+            return {written, gainErr};
         }
         written.push_back(outFile.string());
     }

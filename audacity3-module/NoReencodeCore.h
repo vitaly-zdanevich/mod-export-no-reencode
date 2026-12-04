@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -24,6 +25,8 @@ struct ClipData {
     int centShift = 0;
     double stretchRatio = 1.0;
     bool hasNonUnityEnvelope = false;
+    std::vector<std::pair<double, double>> envelopePoints;
+    double envelopeDefault = 1.0;
 
     double sequenceDuration() const {
         return sampleRate > 0.0 ? static_cast<double>(numSamples) / sampleRate : 0.0;
@@ -86,11 +89,25 @@ struct ProjectSnapshot {
     std::vector<std::string> searchDirs;
 };
 
+struct Chapter {
+    double start = 0.0;
+    double end = 0.0;
+    std::string title;
+
+    double duration() const {
+        return end > start ? (end - start) : 0.0;
+    }
+};
+
 struct Segment {
     double start = 0.0;
     double end = 0.0;
     std::string label;
     bool isSilence = false;
+    double timelineStart = 0.0;
+    std::vector<std::pair<double, double>> envelopePoints;
+    double envelopeDefault = 1.0;
+    double envelopeOrigin = 0.0;
 
     double duration() const {
         return end > start ? (end - start) : 0.0;
@@ -105,6 +122,9 @@ struct ExportPlan {
     std::string error;
     bool hasDestructiveEditWarning = false;
     bool collapsedGaps = false;
+    double trackGain = 1.0;
+    bool hasEnvelopeGain = false;
+    std::vector<Chapter> chapters;
 
     bool ok() const { return error.empty() && !segments.empty(); }
     double totalDuration() const {
@@ -127,6 +147,7 @@ struct MediaProbe {
     int channels = 0;
     int64_t bitRate = 0;
     std::string sampleFmt;
+    std::vector<std::pair<std::string, std::string>> existingTags;
     std::string error;
 
     bool ok() const { return error.empty() && hasAudio; }
@@ -158,11 +179,32 @@ ExportPlan buildExportPlan(
     std::optional<double> mediaDuration,
     ExportMode mode = ExportMode::Auto,
     bool invert = false,
-    bool preserveGaps = true);
+    bool preserveGaps = true,
+    const std::string& audioCodec = "",
+    bool includeChapters = false);
 
 std::string sanitizeFilename(const std::string& name, size_t maxLength = 80);
 
 std::string formatTime(double seconds);
+
+double linearGainToDb(double gain);
+
+double evaluateEnvelopeGain(
+    const std::vector<std::pair<double, double>>& points,
+    double t,
+    double defaultVal = 1.0);
+
+double parseReplayGainDb(const std::vector<std::pair<std::string, std::string>>& tags);
+
+double applyOpusOutputGain(
+    const std::string& path,
+    double gainDb,
+    std::string* errorOut = nullptr);
+
+int applyMp3GlobalGain(
+    const std::string& path,
+    const std::function<double(double)>& gainDbAt,
+    std::string* errorOut = nullptr);
 
 std::string generateSilenceFile(
     const MediaProbe& probe,
@@ -177,7 +219,9 @@ std::string exportConcat(
     const std::vector<std::pair<std::string, std::string>>& projectTags = {},
     bool applyProjectTags = false,
     const std::string& ffmpegBin = "ffmpeg",
-    bool replaceMetadata = false);
+    bool replaceMetadata = false,
+    const std::vector<Chapter>& chapters = {},
+    double gainDb = 0.0);
 
 std::pair<std::vector<std::string>, std::string> exportSplit(
     const MediaProbe& probe,
@@ -186,6 +230,7 @@ std::pair<std::vector<std::string>, std::string> exportSplit(
     const std::vector<std::pair<std::string, std::string>>& projectTags = {},
     bool applyProjectTags = false,
     const std::string& ffmpegBin = "ffmpeg",
-    bool replaceMetadata = false);
+    bool replaceMetadata = false,
+    double gainDb = 0.0);
 
 } // namespace no_reencode

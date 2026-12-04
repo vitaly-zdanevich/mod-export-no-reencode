@@ -11,6 +11,16 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .bitstream import (
+    Chapter,
+    apply_mp3_global_gain,
+    apply_opus_output_gain,
+    evaluate_envelope_gain,
+    format_ffmetadata_chapters,
+    linear_gain_to_db,
+    parse_replaygain_db,
+    vorbis_comment_chapter_tags,
+)
 from .planner import Segment
 
 # Mapping matching Audacity's au3/modules/import-export/mod-ffmpeg/FFmpegMetadata.cpp
@@ -51,10 +61,15 @@ class MediaInfo:
     format_name: str
     streams: list[StreamInfo] = field(default_factory=list)
     bit_rate: int | None = None
+    tags: dict[str, str] = field(default_factory=dict)
 
     @property
     def audio_streams(self) -> list[StreamInfo]:
         return [s for s in self.streams if s.codec_type == "audio"]
+
+    @property
+    def primary_audio_codec(self) -> str:
+        return self.audio_streams[0].codec_name.lower() if self.audio_streams else ""
 
     @property
     def video_streams(self) -> list[StreamInfo]:
@@ -103,16 +118,24 @@ def probe_media(media_path: Path, *, ffprobe_bin: str = "ffprobe") -> MediaInfo:
     fmt_br_raw = fmt.get("bit_rate")
     fmt_bit_rate = int(fmt_br_raw) if fmt_br_raw not in (None, "N/A", "") else None
 
+    tags: dict[str, str] = {}
+    for k, v in (fmt.get("tags") or {}).items():
+        tags[str(k)] = str(v)
+
     streams: list[StreamInfo] = []
     for raw in payload.get("streams") or []:
         disp = raw.get("disposition") or {}
         br = raw.get("bit_rate")
         sr = raw.get("sample_rate")
         sf = raw.get("sample_fmt")
+        ctype = str(raw.get("codec_type", ""))
+        if ctype == "audio":
+            for k, v in (raw.get("tags") or {}).items():
+                tags.setdefault(str(k), str(v))
         streams.append(
             StreamInfo(
                 index=int(raw.get("index", 0)),
-                codec_type=str(raw.get("codec_type", "")),
+                codec_type=ctype,
                 codec_name=str(raw.get("codec_name", "")),
                 bit_rate=int(br) if br not in (None, "N/A", "") else None,
                 sample_rate=int(sr) if sr not in (None, "N/A", "") else None,
@@ -128,6 +151,7 @@ def probe_media(media_path: Path, *, ffprobe_bin: str = "ffprobe") -> MediaInfo:
         format_name=str(fmt.get("format_name", "")),
         streams=streams,
         bit_rate=fmt_bit_rate,
+        tags=tags,
     )
 
 
@@ -183,6 +207,97 @@ def _use_output_side_seek(media_info: MediaInfo, stream_selection: str) -> bool:
     return False
 
 
+def _is_mp4_family(path: Path) -> bool:
+    return path.suffix.lower() in (".m4a", ".mp4", ".m4b", ".m4v", ".mov")
+
+
+def _uses_vorbis_comment_chapters(media_info: MediaInfo) -> bool:
+    return media_info.primary_audio_codec in ("vorbis", "flac")
+
+
+def _build_replaygain_tags(media_info: MediaInfo, gain_db: float) -> list[tuple[str, str]]:
+    """Build ReplayGain tag(s) for codecs without mandatory bitstream gain."""
+    codec = media_info.primary_audio_codec
+    if abs(gain_db) <= 0.01 or codec in ("opus", "mp3", ""):
+        return []
+    total_db = parse_replaygain_db(media_info.tags) + gain_db
+    return [("REPLAYGAIN_TRACK_GAIN", f"{total_db:+.2f} dB")]
+
+
+def _append_tags_for_output(
+    cmd: list[str],
+    media_info: MediaInfo,
+    output_path: Path,
+    tags: list[tuple[str, str]],
+    *,
+    is_custom_tag: bool = False,
+) -> None:
+    if not tags:
+        return
+    if is_custom_tag and _is_mp4_family(output_path):
+        cmd.extend(["-movflags", "use_metadata_tags"])
+    meta_flag = "-metadata:s:a:0" if media_info.primary_audio_codec == "vorbis" else "-metadata"
+    for key, value in tags:
+        cmd.extend([meta_flag, f"{key}={value}"])
+
+
+def _apply_post_export_gain(
+    media_info: MediaInfo,
+    segments: list[Segment],
+    output_path: Path,
+    gain_db: float,
+    *,
+    dry_run: bool,
+    verbose: bool,
+) -> None:
+    """Apply lossless bitstream gain (Opus output_gain or MP3 global_gain + envelopes)."""
+    codec = media_info.primary_audio_codec
+    has_env = any(bool(seg.envelope_points) for seg in segments if not seg.is_silence)
+
+    if codec == "opus" and abs(gain_db) > 0.005:
+        if dry_run or verbose:
+            print(f"  [patch OpusHead output_gain: {gain_db:+.2f} dB -> {output_path}]")
+        if not dry_run:
+            try:
+                apply_opus_output_gain(output_path, gain_db)
+            except (OSError, ValueError) as exc:
+                raise FFmpegError(f"Failed applying Opus output_gain: {exc}") from exc
+        return
+
+    if codec == "mp3" and (abs(gain_db) > 0.005 or has_env):
+        spans: list[tuple[float, float, Segment]] = []
+        cursor = 0.0
+        for seg in segments:
+            dur = seg.duration
+            if dur > 0.0:
+                spans.append((cursor, cursor + dur, seg))
+                cursor += dur
+
+        def gain_at(t_out: float) -> float:
+            for out0, out1, seg in spans:
+                if t_out < out1 or seg is spans[-1][2]:
+                    if seg.is_silence:
+                        return 0.0
+                    env_db = 0.0
+                    if seg.envelope_points:
+                        t_env = seg.envelope_origin + max(0.0, t_out - out0)
+                        env_val = evaluate_envelope_gain(
+                            seg.envelope_points, t_env, seg.envelope_default
+                        )
+                        env_db = linear_gain_to_db(env_val)
+                    return gain_db + env_db
+            return gain_db
+
+        if dry_run or verbose:
+            desc = f"{gain_db:+.2f} dB" + (" + envelope" if has_env else "")
+            print(f"  [patch MP3 global_gain: {desc} -> {output_path}]")
+        if not dry_run:
+            try:
+                apply_mp3_global_gain(output_path, gain_at)
+            except (OSError, ValueError) as exc:
+                raise FFmpegError(f"Failed applying MP3 global_gain: {exc}") from exc
+
+
 def _build_extract_cmd(
     ffmpeg_exe: str,
     media_info: MediaInfo,
@@ -192,6 +307,8 @@ def _build_extract_cmd(
     stream_selection: str,
     overwrite: bool,
     extra_metadata: list[tuple[str, str]] | None = None,
+    custom_metadata: list[tuple[str, str]] | None = None,
+    chapters_file: Path | None = None,
     preserve_metadata: bool = True,
     is_intermediate: bool = False,
 ) -> list[str]:
@@ -204,27 +321,35 @@ def _build_extract_cmd(
     ]
     need_start = segment.start > END_EPSILON_SEC
     need_end = media_info.duration is None or segment.end < media_info.duration - END_EPSILON_SEC
+    output_seek = _use_output_side_seek(media_info, stream_selection)
 
-    if _use_output_side_seek(media_info, stream_selection):
-        # Output-side -ss / -t for Ogg audio gives packet-level precision
-        # instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
-        cmd.extend(["-i", str(media_info.path)])
-        if need_start:
-            cmd.extend(["-ss", _format_ts(segment.start)])
-        if need_end:
-            cmd.extend(["-t", _format_ts(segment.duration)])
-    else:
+    if not output_seek:
         if need_start:
             cmd.extend(["-ss", _format_ts(segment.start)])
         if need_end:
             cmd.extend(["-to", _format_ts(segment.end)])
-        cmd.extend(["-i", str(media_info.path)])
+    cmd.extend(["-i", str(media_info.path)])
+
+    if chapters_file is not None and not is_intermediate:
+        cmd.extend(["-f", "ffmetadata", "-i", str(chapters_file)])
+
+    if output_seek:
+        # Output-side -ss / -t for Ogg audio gives packet-level precision
+        # instead of snapping to coarse Ogg page boundaries (~0.5-1s for Vorbis).
+        if need_start:
+            cmd.extend(["-ss", _format_ts(segment.start)])
+        if need_end:
+            cmd.extend(["-t", _format_ts(segment.duration)])
 
     cmd.extend(_stream_map_args(media_info, stream_selection))
     if preserve_metadata and not is_intermediate:
         cmd.extend(["-map_metadata", "0"])
+    if chapters_file is not None and not is_intermediate:
+        cmd.extend(["-map_chapters", "1"])
     for key, value in extra_metadata or []:
         cmd.extend(["-metadata", f"{key}={value}"])
+    if custom_metadata and not is_intermediate:
+        _append_tags_for_output(cmd, media_info, output_path, custom_metadata, is_custom_tag=True)
     cmd.extend(["-c", "copy"])
     if is_intermediate and output_path.suffix.lower() == ".mp3":
         cmd.extend(["-write_xing", "0", "-id3v2_version", "0"])
@@ -434,6 +559,8 @@ def export_concat(
     stream_selection: str = "auto",
     overwrite: bool = False,
     extra_metadata: list[tuple[str, str]] | None = None,
+    chapters: list[Chapter] | None = None,
+    gain_db: float = 0.0,
     dry_run: bool = False,
     verbose: bool = False,
     ffmpeg_bin: str = "ffmpeg",
@@ -457,7 +584,13 @@ def export_concat(
     if not dry_run:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Single segment: direct stream copy with no temporary files.
+    use_vorbis_chapters = bool(chapters) and _uses_vorbis_comment_chapters(media_info)
+    use_ffmeta_chapters = bool(chapters) and not use_vorbis_chapters
+    custom_tags: list[tuple[str, str]] = _build_replaygain_tags(media_info, gain_db)
+    if use_vorbis_chapters and chapters:
+        custom_tags.extend(vorbis_comment_chapter_tags(chapters))
+
+    # Single segment: direct stream copy (using a temp file only if ffmetadata chapters are needed).
     if len(segments) == 1:
         if segments[0].is_silence:
             cmd = generate_silence_file(
@@ -471,17 +604,56 @@ def export_concat(
             )
             commands.append(cmd)
             return commands
-        cmd = _build_extract_cmd(
-            ffmpeg_exe,
-            media_info,
-            segments[0],
-            output_path,
-            stream_selection=stream_selection,
-            overwrite=overwrite,
-            extra_metadata=extra_metadata,
+
+        if use_ffmeta_chapters and chapters:
+            if dry_run:
+                cmd = _build_extract_cmd(
+                    ffmpeg_exe,
+                    media_info,
+                    segments[0],
+                    output_path,
+                    stream_selection=stream_selection,
+                    overwrite=overwrite,
+                    extra_metadata=extra_metadata,
+                    custom_metadata=custom_tags,
+                    chapters_file=Path("<temp_dir>/chapters.ffmeta"),
+                )
+                commands.append(cmd)
+                _run_cmd(cmd, dry_run=True, verbose=verbose)
+            else:
+                with tempfile.TemporaryDirectory(prefix="aup_no_reencode_ch_") as ch_tmp:
+                    ch_file = Path(ch_tmp) / "chapters.ffmeta"
+                    ch_file.write_text(format_ffmetadata_chapters(chapters), encoding="utf-8")
+                    cmd = _build_extract_cmd(
+                        ffmpeg_exe,
+                        media_info,
+                        segments[0],
+                        output_path,
+                        stream_selection=stream_selection,
+                        overwrite=overwrite,
+                        extra_metadata=extra_metadata,
+                        custom_metadata=custom_tags,
+                        chapters_file=ch_file,
+                    )
+                    commands.append(cmd)
+                    _run_cmd(cmd, dry_run=False, verbose=verbose)
+        else:
+            cmd = _build_extract_cmd(
+                ffmpeg_exe,
+                media_info,
+                segments[0],
+                output_path,
+                stream_selection=stream_selection,
+                overwrite=overwrite,
+                extra_metadata=extra_metadata,
+                custom_metadata=custom_tags,
+            )
+            commands.append(cmd)
+            _run_cmd(cmd, dry_run=dry_run, verbose=verbose)
+
+        _apply_post_export_gain(
+            media_info, segments, output_path, gain_db, dry_run=dry_run, verbose=verbose
         )
-        commands.append(cmd)
-        _run_cmd(cmd, dry_run=dry_run, verbose=verbose)
         return commands
 
     # Multiple segments: extract each clip with -c copy (and generate silence gaps), then concat.
@@ -532,16 +704,23 @@ def export_concat(
             str(tmp_dir / "concat.txt"),
             "-i",
             str(media_info.path),
-            "-map",
-            "0",
-            "-map_metadata",
-            "1",
         ]
+        if use_ffmeta_chapters:
+            concat_cmd.extend(["-f", "ffmetadata", "-i", str(tmp_dir / "chapters.ffmeta")])
+        concat_cmd.extend(["-map", "0", "-map_metadata", "1"])
+        if use_ffmeta_chapters:
+            concat_cmd.extend(["-map_chapters", "2"])
         for key, value in extra_metadata or []:
             concat_cmd.extend(["-metadata", f"{key}={value}"])
+        _append_tags_for_output(
+            concat_cmd, media_info, output_path, custom_tags, is_custom_tag=True
+        )
         concat_cmd.extend(["-c", "copy", str(output_path)])
         commands.append(concat_cmd)
         _run_cmd(concat_cmd, dry_run=True, verbose=verbose)
+        _apply_post_export_gain(
+            media_info, segments, output_path, gain_db, dry_run=True, verbose=verbose
+        )
         return commands
 
     with tempfile.TemporaryDirectory(prefix="aup_no_reencode_") as tmp_str:
@@ -596,17 +775,26 @@ def export_concat(
             str(concat_list),
             "-i",
             str(media_info.path),
-            "-map",
-            "0",
-            "-map_metadata",
-            "1",
         ]
+        if use_ffmeta_chapters and chapters:
+            ch_file = tmp_dir / "chapters.ffmeta"
+            ch_file.write_text(format_ffmetadata_chapters(chapters), encoding="utf-8")
+            concat_cmd.extend(["-f", "ffmetadata", "-i", str(ch_file)])
+        concat_cmd.extend(["-map", "0", "-map_metadata", "1"])
+        if use_ffmeta_chapters and chapters:
+            concat_cmd.extend(["-map_chapters", "2"])
         for key, value in extra_metadata or []:
             concat_cmd.extend(["-metadata", f"{key}={value}"])
+        _append_tags_for_output(
+            concat_cmd, media_info, output_path, custom_tags, is_custom_tag=True
+        )
         concat_cmd.extend(["-c", "copy", str(output_path)])
         commands.append(concat_cmd)
         _run_cmd(concat_cmd, dry_run=False, verbose=verbose)
 
+    _apply_post_export_gain(
+        media_info, segments, output_path, gain_db, dry_run=False, verbose=verbose
+    )
     return commands
 
 
@@ -618,6 +806,7 @@ def export_split(
     stream_selection: str = "auto",
     overwrite: bool = False,
     extra_metadata: list[tuple[str, str]] | None = None,
+    gain_db: float = 0.0,
     dry_run: bool = False,
     verbose: bool = False,
     ffmpeg_bin: str = "ffmpeg",
@@ -636,6 +825,7 @@ def export_split(
     used_names: set[str] = set()
     outputs: list[Path] = []
     commands: list[list[str]] = []
+    replaygain_tags = _build_replaygain_tags(media_info, gain_db)
 
     for idx, seg in enumerate(audio_segments, start=1):
         safe = sanitize_filename(seg.label)
@@ -668,9 +858,13 @@ def export_split(
             stream_selection=stream_selection,
             overwrite=overwrite,
             extra_metadata=seg_meta,
+            custom_metadata=replaygain_tags,
         )
         outputs.append(out_file)
         commands.append(cmd)
         _run_cmd(cmd, dry_run=dry_run, verbose=verbose)
+        _apply_post_export_gain(
+            media_info, [seg], out_file, gain_db, dry_run=dry_run, verbose=verbose
+        )
 
     return outputs, commands

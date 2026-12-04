@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .aup import AudacityProjectInfo, LabelTrackInfo, WaveTrackInfo
+from .bitstream import Chapter, linear_gain_to_db
 
 MIN_SEGMENT_SEC = 1e-3
 GAP_THRESHOLD_SEC = 0.02
@@ -22,6 +23,9 @@ class Segment:
     label: str = ""
     timeline_start: float | None = None
     is_silence: bool = False
+    envelope_points: tuple[tuple[float, float], ...] = ()
+    envelope_default: float = 1.0
+    envelope_origin: float = 0.0
 
     @property
     def duration(self) -> float:
@@ -36,6 +40,9 @@ class ExportPlan:
     source_description: str = ""
     has_destructive_edit_warning: bool = False
     collapsed_gaps: bool = False
+    track_gain: float = 1.0
+    has_envelope_gain: bool = False
+    chapters: list[Chapter] = field(default_factory=list)
 
     @property
     def total_duration(self) -> float:
@@ -168,11 +175,14 @@ def _plan_from_clips(
     invert: bool,
     preserve_gaps: bool,
     warnings: list[str],
+    codec: str | None = None,
+    apply_gain: bool = True,
 ) -> ExportPlan:
     track = _select_wave_track(project, track_selector, warnings)
     if not track.clips:
         raise PlanningError(f"Selected wave track {track.name!r} has no clips.")
 
+    codec_lower = (codec or "").lower()
     if project.master_active_effects:
         warnings.append(
             f"Master realtime effects are active ({', '.join(project.master_active_effects)}); "
@@ -184,9 +194,17 @@ def _plan_from_clips(
             "they will be ignored during stream copy."
         )
     if abs(track.gain - 1.0) > 1e-4:
-        warnings.append(
-            f"Track gain is {track.gain:.3f} (not 1.0); volume changes are ignored during stream copy."
-        )
+        gain_db = linear_gain_to_db(track.gain)
+        if not apply_gain or not codec_lower:
+            warnings.append(
+                f"Track gain is {track.gain:.3f} ({gain_db:+.2f} dB, not 1.0); "
+                "volume changes are ignored during stream copy."
+            )
+        elif codec_lower not in ("opus", "mp3"):
+            warnings.append(
+                f"Track gain ({gain_db:+.2f} dB) will be written as a REPLAYGAIN_TRACK_GAIN "
+                "metadata tag (players without ReplayGain enabled, such as browsers, may ignore it)."
+            )
     if abs(track.pan) > 1e-4:
         warnings.append(
             f"Track pan is {track.pan:.3f} (not 0.0); pan changes are ignored during stream copy."
@@ -197,6 +215,7 @@ def _plan_from_clips(
     prev_play_end: float | None = None
     has_destructive_edit_warning = False
     collapsed_gaps = False
+    has_envelope_gain = False
 
     for idx, clip in enumerate(sorted_clips):
         if clip.cent_shift != 0 or abs(clip.stretch_ratio - 1.0) > 1e-4:
@@ -206,10 +225,14 @@ def _plan_from_clips(
                 "these are ignored during stream copy."
             )
         if clip.has_non_unity_envelope:
-            warnings.append(
-                f"Clip {idx + 1} ({clip.name!r}) has envelope volume points; "
-                "envelopes are ignored during stream copy."
-            )
+            if apply_gain and codec_lower == "mp3" and not invert:
+                has_envelope_gain = True
+            else:
+                warnings.append(
+                    f"Clip {idx + 1} ({clip.name!r}) has envelope volume points; "
+                    "envelopes are only applied losslessly for MP3 (1.5 dB steps) and are "
+                    "ignored for other codecs."
+                )
 
         if media_duration is not None and clip.has_sequence_info and clip.sequence_duration > 0:
             diff = abs(clip.sequence_duration - media_duration)
@@ -249,8 +272,18 @@ def _plan_from_clips(
                     warnings.append(
                         f"Clips {idx} and {idx + 1} overlap by {-gap:.3f}s on the timeline."
                     )
+            env_pts = (
+                tuple(clip.envelope_points) if (apply_gain and clip.has_non_unity_envelope) else ()
+            )
             segments.append(
-                Segment(start=start, end=end, label=clip.name, timeline_start=clip.play_start)
+                Segment(
+                    start=start,
+                    end=end,
+                    label=clip.name,
+                    timeline_start=clip.play_start,
+                    envelope_points=env_pts,
+                    envelope_origin=start,
+                )
             )
             prev_play_end = clip.play_end
 
@@ -272,6 +305,8 @@ def _plan_from_clips(
         source_description=f"wave track {track.index} ({track.name!r}, {len(track.clips)} clip(s))",
         has_destructive_edit_warning=has_destructive_edit_warning,
         collapsed_gaps=collapsed_gaps,
+        track_gain=track.gain if apply_gain else 1.0,
+        has_envelope_gain=has_envelope_gain,
     )
 
 
@@ -342,6 +377,55 @@ def _plan_from_labels(
     )
 
 
+def build_chapters_from_labels(
+    label_track: LabelTrackInfo,
+    segments: list[Segment],
+    total_output_duration: float,
+) -> list[Chapter]:
+    """Convert an Audacity label track into chapters mapped onto the exported output timeline."""
+    labels = sorted(label_track.labels, key=lambda lbl: (lbl.start, lbl.end))
+    if not labels or total_output_duration <= MIN_SEGMENT_SEC:
+        return []
+
+    spans: list[tuple[float, float, float, float]] = []
+    out_cursor = 0.0
+    for seg in segments:
+        dur = seg.duration
+        if dur <= 0.0:
+            continue
+        tl_start = seg.timeline_start if seg.timeline_start is not None else seg.start
+        spans.append((tl_start, tl_start + dur, out_cursor, out_cursor + dur))
+        out_cursor += dur
+
+    def map_time(t: float) -> float:
+        if not spans:
+            return max(0.0, min(t, total_output_duration))
+        if t <= spans[0][0]:
+            return spans[0][2]
+        prev_out_end = spans[0][2]
+        for tl0, tl1, out0, out1 in spans:
+            if tl0 <= t <= tl1:
+                return out0 + (t - tl0)
+            if t < tl0:
+                return prev_out_end
+            prev_out_end = out1
+        return total_output_duration
+
+    chapters: list[Chapter] = []
+    for idx, lbl in enumerate(labels):
+        ch_start = map_time(lbl.start)
+        if lbl.is_point:
+            ch_end = (
+                map_time(labels[idx + 1].start) if idx + 1 < len(labels) else total_output_duration
+            )
+        else:
+            ch_end = map_time(lbl.end)
+        if ch_end - ch_start > MIN_SEGMENT_SEC:
+            chapters.append(Chapter(start=ch_start, end=ch_end, title=lbl.title))
+
+    return chapters
+
+
 def build_export_plan(
     project: AudacityProjectInfo,
     *,
@@ -351,6 +435,9 @@ def build_export_plan(
     label_track: str | None = None,
     invert: bool = False,
     preserve_gaps: bool = True,
+    codec: str | None = None,
+    apply_gain: bool = True,
+    include_chapters: bool = False,
 ) -> ExportPlan:
     """Build a validated stream-copy cut plan from a parsed Audacity project or labels file."""
     warnings: list[str] = []
@@ -364,6 +451,26 @@ def build_export_plan(
     if mode not in ("auto", "clips", "labels"):
         raise PlanningError(f"Unsupported mode: {mode!r}")
 
+    if include_chapters and mode == "auto" and project.source_kind == "labels_txt":
+        if media_duration is None or media_duration <= 0:
+            raise PlanningError(
+                "--chapters with a labels .txt file requires a known media duration."
+            )
+        lbl_track = _select_label_track(project, label_track, warnings)
+        segments = [Segment(start=0.0, end=media_duration, timeline_start=0.0)]
+        chapters = build_chapters_from_labels(lbl_track, segments, media_duration)
+        if not chapters:
+            raise PlanningError(f"Label track {lbl_track.name!r} produced no valid chapters.")
+        return ExportPlan(
+            mode="clips",
+            segments=segments,
+            warnings=warnings,
+            source_description=(
+                f"full audio + {len(chapters)} chapter(s) from label track {lbl_track.name!r}"
+            ),
+            chapters=chapters,
+        )
+
     resolved_mode = mode
     if resolved_mode == "auto":
         if project.source_kind == "labels_txt":
@@ -372,7 +479,7 @@ def build_export_plan(
             has_labels = any(bool(lt.labels) for lt in project.label_tracks)
             audible_waves = [t for t in _audible_wave_tracks(project) if t.clips]
             has_waves = bool(audible_waves)
-            if track is not None:
+            if (include_chapters and has_waves) or track is not None:
                 resolved_mode = "clips"
             elif label_track is not None or (
                 has_labels and (not has_waves or not _has_clip_edits(audible_waves[0]))
@@ -383,7 +490,8 @@ def build_export_plan(
                 if has_labels:
                     warnings.append(
                         "Project has both edited clips and labels; defaulting to --mode clips. "
-                        "Pass --mode labels to cut using the label track instead."
+                        "Pass --mode labels to cut using the label track, or --chapters to embed "
+                        "labels as chapter markers."
                     )
             elif has_labels:
                 resolved_mode = "labels"
@@ -391,5 +499,26 @@ def build_export_plan(
                 raise PlanningError("Project contains neither audible clips nor labels.")
 
     if resolved_mode == "clips":
-        return _plan_from_clips(project, media_duration, track, invert, preserve_gaps, warnings)
-    return _plan_from_labels(project, media_duration, label_track, invert, warnings)
+        plan = _plan_from_clips(
+            project,
+            media_duration,
+            track,
+            invert,
+            preserve_gaps,
+            warnings,
+            codec=codec,
+            apply_gain=apply_gain,
+        )
+    else:
+        plan = _plan_from_labels(project, media_duration, label_track, invert, warnings)
+
+    if include_chapters:
+        lbl_track = _select_label_track(project, label_track, plan.warnings)
+        plan.chapters = build_chapters_from_labels(lbl_track, plan.segments, plan.total_duration)
+        if not plan.chapters:
+            plan.warnings.append(
+                f"Label track {lbl_track.name!r} had no labels overlapping the exported timeline; "
+                "no chapters will be embedded."
+            )
+
+    return plan
